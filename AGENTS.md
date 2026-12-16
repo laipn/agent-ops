@@ -2,6 +2,19 @@
 
 These rules govern how an agent works on the computer and on the shared box. Each rule says whether code enforces it or whether it is policy the agent follows.
 
+## Pushing changes
+
+- When the owner agrees with a design or asks for a change, treat it as approval to make the change and push it, with tests and commits on the way. Agreement includes replies such as "yes", "sure", "do it", "try it", "let's do it that way", and "fix it". Do not ask again before pushing. Policy.
+- Push as soon as the repository's tests and checks pass, then report the commit link in one line. Policy.
+- Push fast-forward only. Never force-push, rewrite pushed history, or skip a check. Policy.
+- If a push is blocked or a check fails, tell the owner right away instead of working around it. Policy.
+- Ask the owner first before any of these steps, even inside an approved change. Policy.
+  - Deleting files or data the agent did not create.
+  - Uploading anywhere new.
+  - Sending a message to anyone.
+  - Adding a check, or changing a check's criteria.
+- When the wording of a request seems off, do what the owner clearly meant. When the meaning is unclear, push back with a better wording instead of guessing. Policy.
+
 ## Working on the computer
 
 - Do computer work only through the hidden job runner (`runner/job_runner.py`). Never use Shell on the computer, because even a listing opens a visible console. Reading and copying files (Read, CopyToBox, CopyFromBox) open no window and are allowed. Policy.
