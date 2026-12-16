@@ -35,6 +35,12 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 - Pushes are serial: one push job at a time, and the next waits for the previous to land or stop. Policy; the `repo-clone` lock (`# runner-lock: repo-clone`) keeps two repo jobs from running at once. Enforced only between jobs that name that lock.
 - Push fast-forward only, never force. A push job fetches again before pushing and leaves its commit local if origin moved. Policy in each push job; see `runner/templates/bp_push.py`.
 
+## Cloud agent git lands
+
+- When cloud or coordinator work is ready, commit and push it without waiting for an explicit “commit/push” ask. Infer that intent from finished work and from the PR / Commit and Push / Changes chrome near the prompt (per Lai, 2026-12-15).
+- Open or update pull requests without waiting. Batch related lands into fewer PRs when that saves usage.
+- Policy.
+
 ## Graphics card and exports
 
 - Run one local graphics-card job and one export at a time. The runner allows one resolve-lane job at a time, which covers Resolve exports. The runner admits up to 3 gpu-lane jobs if free graphics memory and system memory allow. So one graphics-card job at a time is policy beyond that.
