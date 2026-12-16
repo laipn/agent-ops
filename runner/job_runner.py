@@ -1,4 +1,12 @@
-# Hidden lane-based job runner v5.6.0.
+# Hidden lane-based job runner v5.6.1.
+# v5.6.1: OLLAMA MEASUREMENT. At the end of a gpu-lane job, gj_end records vram_mb as the job's own peak graphics-memory increase
+#    (delta) only. Before v5.6.1 it added the size of the Ollama model loaded on 11434 at the job's start for any job flagged as using
+#    Ollama, so a job that started with the model already loaded recorded the model size on top of its own increase and its kind
+#    reserved that memory again at admission. ollama_loaded_at_start_mb stays in each record for information only. Records written
+#    before v5.6.1 keep their old vram_mb. The v4 lane note below no longer says gpu jobs run one at a time.
+#    Recommended practice for Ollama: a load job loads the model first with a short keep-alive, and worker jobs use the loaded model
+#    and exit cleanly without doing anything when it is not loaded. See AGENTS.md, "Graphics-card admission and model jobs".
+# --- v5.6.0 notes below ---
 # v5.6.0 (per the streamer 2026-12-16 03:05): NO DEFAULT COUNT CAP ON GPU JOBS. The gpu lane no longer stops at 3 running jobs by
 #    default. How many gpu jobs run at once is decided by the v5.4.0 admission checks: VRAM reservation (p95 of the last 20 clean solo
 #    runs + 1.5 GB), the RAM reserve + 2 GB check, the GPU/CPU busy gate (95% since v5.6.0), solo runs for unknown or unmeasured kinds and for OOM
@@ -48,8 +56,8 @@
 #    "# runner-kind: <kind>[:<setting>]" (vision, whisper, parakeet, demucs, diarization, other; e.g. vision:p4), else inferred from the
 #    script when exactly one of qwen-vl/llava, faster_whisper, parakeet, demucs, pyannote matches, else "unknown". While gpu jobs run, a
 #    monitor thread samples nvidia-smi (used VRAM, util), system RAM and CPU every 2 s; at the end the per-job peak VRAM/RAM delta is saved
-#    to gpu_kind_stats.json next to this file (Ollama-backed kinds add the model VRAM already loaded on 11434 at start, so warm runs
-#    still count as a cold load). A kind's reserve = p95 of its last 20 clean solo runs + any error bump. A queued gpu job starts when
+#    to gpu_kind_stats.json next to this file (the job's own increase only; before v5.6.1 Ollama-backed kinds also added the model
+#    VRAM already loaded on 11434 at start). A kind's reserve = p95 of its last 20 clean solo runs + any error bump. A queued gpu job starts when
 #    reserve + 1.5 GB fits free VRAM minus what running jobs were promised but have not used yet, free RAM fits its RAM reserve + 2 GB,
 #    and GPU util / CPU are under 90% (95% since v5.6.0; only checked when another gpu job runs). Up to 3 gpu jobs at once (no default cap since v5.6.0). Unknown/unmeasured kinds run
 #    alone (old behaviour, "# runner-vram-gb" still sets their need). A job that cannot start is skipped and later ones may start, but
@@ -110,7 +118,7 @@
 # .py jobs run under the venv's python.exe with CREATE_NO_WINDOW and the jobs\site sitecustomize guard; .ps1 jobs in hidden powershell.
 # v4 adds LANES, picked by a header line in the job's first 30 lines:   # runner-lane: resolve | gpu | cpu
 #    resolve : anything driving the Resolve scripting API; one at a time.
-#    gpu     : CUDA work (whisper, pyannote, demucs, ollama, vision); one at a time. Before it starts the runner checks free VRAM
+#    gpu     : CUDA work (whisper, pyannote, demucs, ollama, vision); several at once when their reservations fit (since v5.4.0). Before it starts the runner checks free VRAM
 #              with nvidia-smi (hidden); "# runner-vram-gb: N" sets the need (default 4). Not enough free -> it waits and logs the wait
 #              (nobody's model is ever unloaded).
 #    cpu     : ffmpeg analysis, downloads, file ops; up to 2 at a time.
@@ -150,7 +158,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v5.6.0"
+VER="v5.6.1"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -893,7 +901,7 @@ def gj_end(name,lane,code,why,errs):
     with STATE: g=GJ.pop(name,None)
     if not g or g["base_used"] is None or g["kind"]=="unknown": return None
     d=max(0.0,(g["peak_used"] or 0)-g["base_used"]); r=max(0.0,(g["base_avail"] or 0)-(g["min_avail"] or 0)) if g["base_avail"] is not None else 0.0
-    est=d+(g["ol_loaded"] if g["ollama"] else 0.0)
+    est=d   # v5.6.1: the job's own increase only; the loaded Ollama model is already counted as used
     use=bool(g["solo"] and code==0 and not why and not errs)
     rec={"t":time.strftime("%Y-%m-%d %H:%M:%S"),"job":name,"vram_mb":round(est),"vram_delta_mb":round(d),"ollama_loaded_at_start_mb":round(g["ol_loaded"]),"ram_mb":round(r),"base_used_mb":round(g["base_used"]),"peak_used_mb":round(g["peak_used"] or 0),"solo":g["solo"],"exit":str(code),"dur_s":round(time.time()-g["t0"],1),"use":use,"errors":sorted(errs)}
     with STATS_LOCK:
@@ -902,7 +910,7 @@ def gj_end(name,lane,code,why,errs):
     if use: fade_bumps(g["kind"],name)
     res=kind_reserve(g["kind"])
     check_suspect(g["kind"],name,os.path.join(LOGS,os.path.splitext(name)[0]+".log"))
-    rlog("gpu measure %s kind=%s peak +%.2f GB VRAM (est %.2f GB incl. loaded Ollama model), +%.2f GB RAM, solo=%s used=%s -> reserve now %s lane=%s"%(name,g["kind"],d/1024,est/1024,r/1024,g["solo"],use,("%.2f GB VRAM / %.2f GB RAM"%(res[0]/1024,res[1]/1024)) if res else "unmeasured",lane))
+    rlog("gpu measure %s kind=%s peak +%.2f GB VRAM (est %.2f GB), +%.2f GB RAM, solo=%s used=%s -> reserve now %s lane=%s"%(name,g["kind"],d/1024,est/1024,r/1024,g["solo"],use,("%.2f GB VRAM / %.2f GB RAM"%(res[0]/1024,res[1]/1024)) if res else "unmeasured",lane))
     return g
 def gpu_monitor():
     last_spill=0.0

@@ -44,9 +44,79 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics card and exports
 
-- Run one local graphics-card job and one export at a time. The runner allows one resolve-lane job at a time, which covers Resolve exports. Since v5.6.0 the runner admits gpu-lane jobs by measured graphics-memory reservation, with no default limit on their number (a limit applies only when `RUNNER_GPU_MAX` is set), a second gpu-lane job starts only while graphics-card and processor use are below 95%, and when memory errors happen while several gpu-lane jobs run, the job admitted last is blamed. So one graphics-card job at a time is policy beyond that.
+- Run one local graphics-card job and one export at a time. The runner allows one resolve-lane job at a time, which covers Resolve exports. The runner admits gpu-lane jobs by measured graphics memory, as [Graphics-card admission and model jobs](#graphics-card-admission-and-model-jobs) explains. So one graphics-card job at a time is policy beyond that.
 - Never change a Resolve project or timeline while Resolve is exporting.
 - Scale local models to free graphics memory while the computer's owner is gaming. Policy.
+
+## Graphics-card admission and model jobs
+
+The runner (`runner/job_runner.py`, v5.6.1) decides how many gpu-lane jobs run together from measured graphics memory.
+
+### Lanes and parallel gpu-lane jobs
+
+- The resolve lane runs one job at a time, and the cpu lane runs up to two.
+- A job with no `# runner-lane:` line is exclusive. It starts only when every lane is idle, and no other job starts while it runs. An unknown lane name is treated the same way.
+- Gpu-lane jobs run in parallel when each new job's reservation fits. There is no limit on how many run together unless `RUNNER_GPU_MAX` is set to a positive number.
+- While another gpu-lane job runs, a queued gpu-lane job starts only while graphics-card use and processor use are both below 95%.
+
+### A job's kind and its reservation
+
+A gpu-lane job's kind comes from `# runner-kind: <kind>` in its first 30 lines. Without that tag, the runner infers the kind from the script when exactly one known kind matches. Otherwise the kind is unknown. The runner keeps each kind's measurements in `gpu_kind_stats.json` beside the runner.
+
+When a gpu-lane job ends, the runner records the job's peak graphics-memory increase over the level at its start, and its peak system-memory increase. Since v5.6.1, the record of a job that uses Ollama is the same increase, with nothing added for a model that was already loaded.
+
+A clean solo run is a run with no other gpu-lane or resolve-lane job, exit 0, and no out-of-memory, spill, or swap error. A kind is unmeasured until it has one.
+
+For a measured kind, the reservation is the 95th percentile of its last 20 clean solo runs, plus any error bump (see [Errors, blame, and bumps](#errors-blame-and-bumps)). The graphics-memory reservation is at least 256 megabytes (MB).
+
+### When a gpu-lane job starts
+
+- An unmeasured or unknown kind runs alone. It waits until no other gpu-lane job runs, and other gpu-lane jobs wait while it runs. A job requeued to run alone after an out-of-memory error does the same.
+- A measured kind starts beside running gpu-lane jobs when free graphics memory, minus what running gpu-lane jobs were promised but have not used yet, covers its reservation plus a 1.5 gigabyte (GB) margin.
+- Free system memory must also cover the kind's system-memory reservation plus a 2 GB margin. The system-memory check holds the job back only while another gpu-lane job runs.
+- A gpu-lane job that has waited 10m holds back later gpu-lane jobs until it starts.
+
+```mermaid
+flowchart TD
+  Q[Queued gpu-lane job] --> K{Kind measured, and not marked to run alone?}
+  K -- no --> A[Wait until no gpu-lane job runs, then run alone]
+  K -- yes --> B{Another gpu-lane job runs, and the card or processor is at 95% or more?}
+  B -- yes --> W[Wait]
+  B -- no --> F{Free graphics memory minus promised memory covers the reservation plus 1.5 GB?}
+  F -- no --> W
+  F -- yes --> S[Start beside the running gpu-lane jobs]
+```
+
+### Errors, blame, and bumps
+
+- When an out-of-memory error, an Ollama spill to the processor, or heavy swapping is flagged while gpu-lane jobs run, the runner blames the gpu-lane job admitted last. A job running alone blames itself.
+- The blamed job's kind gets a reservation bump of at least 2 GB, or half its current reservation if that is larger.
+- A gpu-lane job that ends with a non-zero exit and an out-of-memory error is requeued once. The retry runs alone only when the crashed job is itself the blamed job. When a newer gpu-lane job is blamed, the retry runs normally, not alone.
+- A kind is marked suspect when it got two or more blame bumps within its last 10 runs, or when its clean solo peaks spread widely (largest above 1.5 times the median). The flag is a report that suggests splitting the kind tag. The flag does not change scheduling by itself.
+- After each clean solo run, a kind's bump drops by 10% of its size right after it was last raised, so the bump is gone after 10 clean solo runs. A new bump resets the fade. A fade never clears a suspect flag.
+
+### Ollama jobs
+
+A loaded Ollama model already uses graphics memory, so the free graphics memory the runner reads already excludes it. When several jobs use the same loaded model, Ollama shares that one copy of the model. Each extra Ollama job adds only its own working memory, such as its context and key-value cache.
+
+The runner flags a gpu-lane job as using Ollama when its script mentions `ollama` or port 11434, or when its kind is a vision kind.
+
+### Load jobs and worker jobs
+
+- A load job loads the model first, before any worker job needs it. The load job gives the model a short keep-alive (time to live), so Ollama unloads the model by itself soon after the worker jobs stop. The load job has its own kind, so its measurement captures the model's size.
+- Worker jobs use the model that the load job loaded, and they never load it themselves. Before each batch, a worker job checks that its model is loaded. When the model is not loaded, the worker job does nothing and exits cleanly (a no-op).
+- Worker jobs have their own kind, separate from the load job. Each kind's measurements then stay separate.
+- Splitting jobs into a load job and worker jobs is a convention for how jobs are written. The runner does not enforce it.
+
+### Fixed in v5.6.1: the model size counted twice
+
+Before v5.6.1, `gj_end` in `runner/job_runner.py` added the size of the Ollama model loaded on port 11434 at the job's start to the recorded increase of any job the runner flagged as using Ollama. The addition was meant to make a warm run count like a cold load.
+
+A worker job starts with the model already loaded, so its increase is only its own working memory. The addition put the model's size on top of that, and at admission the worker kind reserved the model's memory again, although free graphics memory already excludes the loaded model.
+
+Since v5.6.1, `gj_end` records only the job's own increase. Each record still keeps the model size loaded at the start, as `ollama_loaded_at_start_mb`, for information only.
+
+Records written before v5.6.1 keep their old values. A kind whose earlier records include the model size keeps a larger reservation until newer runs replace those records in its last 20 clean solo runs, or until the kind gets a new name.
 
 ## Goose
 
