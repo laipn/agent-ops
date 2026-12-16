@@ -55,11 +55,13 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Parallel sessions and tabs
 
-- When work splits into streams that should stay separate — for example the human is steering one design thread while another stream needs long autonomous work, two serial queues that must not stomp each other, or a decision-blocked land next to unrelated Q&A — the agent proposes that the human open a new session tab (or Project child / split) for one of the streams, instead of mixing them in one prompt thread.
-- Propose early, as soon as the split is clear. Do not wait for the human to ask.
+- When work splits into streams that should stay separate — for example the human is steering one design thread while another stream needs long autonomous work, two serial queues that must not stomp each other, or a decision-blocked land next to unrelated Q&A — create a new session (Project child / worker with its own chat URL) for one of the streams and send the human that link at once. Do not ask them to open it, and do not wait for their OK before creating it.
+- Brief the new session in the kickoff so it can start without them.
+- Act as soon as the split is clear. Do not wait for the human to ask.
 - Keep short status, FAQ answers, and pure background worker reports that need no human steering in the current session.
-- Do not propose a new tab for every minor update or when a background worker with no human conversation is enough.
-- When a session or tab was opened for a bounded purpose (e.g. a gate decision, a one-shot land, a side investigation) and that purpose is done — landed, decided, or clearly abandoned — tell the human they can close that session/tab. Use a `DONE:` line that says so explicitly (e.g. `DONE: this tab's purpose is finished — you can close it.`).
+- Do not spawn a new session for every minor update or when a background worker with no human conversation is enough.
+- If the human never engages and that session's purpose sits idle for a while, stop or archive it. Do not leave unused sessions open forever.
+- When a session or tab was opened for a bounded purpose (e.g. a gate decision, a one-shot land, a side investigation) and that purpose is done — landed, decided, or clearly abandoned — and the human was using it, tell them they can close that session/tab. Use a `DONE:` line that says so explicitly (e.g. `DONE: this tab's purpose is finished — you can close it.`).
 - Do not ask them to close the main ongoing coordinator thread.
 - Do not nag; one clear notice when the purpose completes is enough.
 - Policy.
