@@ -53,13 +53,6 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 - For a usage analysis, total turns, tool calls, and run time per category from session logs, and always include the main agent's own turns as a `main` category.
 - Policy.
 
-## Numbered replies
-
-- In any reply to the owner with two or more paragraphs or items, end each one with a citation-style tag, such as [1], [2], [3], rather than a leading number, which reads like a step. The numbers continue across the separate messages of the same turn.
-- The owner can then refer to any part by number, as in "do 2" or "elaborate on 3", without quoting it.
-- When the reply holds a single go/no-go decision, also end with a one-tap answer card.
-- Policy.
-
 ## Section use in large docs
 
 - When the main agent session or a helper works from a large skill or doc, over about 50,000 characters, it logs which sections it opens. A doc that size is too large to keep in context whole, so the agent reads it section by section. The log shows which sections are rarely needed.
