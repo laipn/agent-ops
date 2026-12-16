@@ -1,11 +1,30 @@
-# Hidden lane-based job runner v5.6.1.
+# Hidden lane-based job runner v5.6.2.
+# v5.6.2: LOAD JOBS AND WORKER JOBS.
+#    ROLE TAG: "# runner-role: load" or "# runner-role: worker" in a gpu-lane job's first 30 lines. The runner keys that job's stats and
+#    reservation by "<kind>:<role>", so a load job and a worker job that share a # runner-kind tag never mix their measurements.
+#    Any other role value is ignored and logged. Without the tag nothing changes.
+#    OLD RECORDS: a kind's reservation (and the suspect spread check) uses each record's vram_delta_mb, the job's own peak increase,
+#    when the record has it, and vram_mb otherwise. Records written before v5.6.1 stored the loaded Ollama model size inside vram_mb,
+#    so this drops that addition from old records at once.
+#    WORKER EXIT CODE: a worker job that finds its model not loaded exits with code 75 and does nothing else. Only exit-0 runs are
+#    clean measurements (gj_end: use = solo and exit 0 and no error), so such a run is recorded but never used, and the finish
+#    notification reports it as failed. The submitter then runs the load job again and resubmits the failed worker jobs.
+#    MODEL IN THE KEY: the stats key of a gpu-lane job becomes "<kind tag>[:<role>]@<model12>". For an Ollama job, model12 is the first
+#    12 hex of the model's digest from Ollama GET /api/tags (read only, no load). The model name comes from "# runner-model: <name>" in
+#    the first 30 lines, else from exactly one distinct "model": "..." literal in the script. When Ollama is unreachable or the model is
+#    not listed, model12 is the model name, and runner.log says so. A job with "# runner-model-file: <path>" (whisper or demucs weights)
+#    uses the first 12 hex of that file's sha256, cached by path, size and mtime. Other jobs keep their key. A new key starts unmeasured,
+#    so its first run is alone. Settings that change memory use stay in the kind tag itself, e.g. "# runner-kind: vision:p4".
+#    The full key is logged (kind=...) and is the key in gpu_kind_stats.json. Older stats entries stay but are no longer used.
+# --- v5.6.1 notes below ---
 # v5.6.1: OLLAMA MEASUREMENT. At the end of a gpu-lane job, gj_end records vram_mb as the job's own peak graphics-memory increase
 #    (delta) only. Before v5.6.1 it added the size of the Ollama model loaded on 11434 at the job's start for any job flagged as using
 #    Ollama, so a job that started with the model already loaded recorded the model size on top of its own increase and its kind
 #    reserved that memory again at admission. ollama_loaded_at_start_mb stays in each record for information only. Records written
 #    before v5.6.1 keep their old vram_mb. The v4 lane note below no longer says gpu jobs run one at a time.
-#    Recommended practice for Ollama: a load job loads the model first with a short keep-alive, and worker jobs use the loaded model
-#    and exit cleanly without doing anything when it is not loaded. See AGENTS.md, "Graphics-card admission and model jobs".
+#    Recommended practice for Ollama: a load job loads the model with a short keep-alive and stays running until it sees that no worker
+#    job uses the model, then unloads it and exits. Worker jobs use the loaded model
+#    and exit with code 75 without doing anything else when it is not loaded. See AGENTS.md, "Graphics-card admission and model jobs".
 # --- v5.6.0 notes below ---
 # v5.6.0 (per the streamer 2026-12-16 03:05): NO DEFAULT COUNT CAP ON GPU JOBS. The gpu lane no longer stops at 3 running jobs by
 #    default. How many gpu jobs run at once is decided by the v5.4.0 admission checks: VRAM reservation (p95 of the last 20 clean solo
@@ -158,7 +177,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v5.6.1"
+VER="v5.6.2"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -578,6 +597,11 @@ SAMPLE_S=2.0
 STATS=os.path.join(RS,"gpu_kind_stats.json")
 OLLAMA_PS=("http://127.0.0.1:11434/api/ps","http://127.0.0.1:11435/api/ps")   # read only (GET)
 KIND_RE=re.compile(r"\s*#\s*runner-kind\s*:\s*([A-Za-z0-9:._-]+)")
+ROLE_RE=re.compile(r"\s*#\s*runner-role\s*:\s*(\S+)")   # v5.6.2
+MODEL_RE=re.compile(r"\s*#\s*runner-model\s*:\s*(\S+)")   # v5.6.2
+MODEL_LIT_RE=re.compile(r"""["']model["']\s*:\s*["']([^"'\s]+)["']""")   # v5.6.2: a model literal in the script
+MODELFILE_RE=re.compile(r"\s*#\s*runner-model-file\s*:\s*(.+?)\s*$")   # v5.6.2
+OLLAMA_TAGS=os.environ.get("RUNNER_OLLAMA_TAGS_URL") or "http://127.0.0.1:11434/api/tags"   # read only (GET)
 INFER=[("vision",re.compile(r"qwen[0-9.]*-?vl|llava|minicpm-v|moondream",re.I)),
        ("whisper",re.compile(r"faster_whisper|WhisperModel\s*\(|whisperx",re.I)),
        ("parakeet",re.compile(r"parakeet",re.I)),
@@ -654,7 +678,7 @@ def cpu_pct():
         di=cur[0]-last[0]; dt=(cur[1]-last[1])+(cur[2]-last[2])
         return max(0.0,min(100.0,100.0*(1-di/float(dt)))) if dt>0 else None
     except Exception: return None
-def job_kind(path):
+def _job_kind_base(path):
     """(kind key, 'tag'|'inferred'|'none', uses_ollama). Tag '# runner-kind: vision:p4' wins; else inferred from the script when exactly one kind matches; else 'unknown'."""
     kind=None
     try:
@@ -664,10 +688,83 @@ def job_kind(path):
         m=KIND_RE.match(l)
         if m: kind=m.group(1).lower(); break
     ol=bool(re.search(r"11434|ollama",txt,re.I))
-    if kind: return kind,"tag",(ol or kind.split(":")[0]=="vision")
+    role=None
+    for l in txt.splitlines()[:30]:
+        m=ROLE_RE.match(l)
+        if m:
+            role=m.group(1).lower()
+            if role not in ("load","worker"):
+                rlog("runner-role '%s' in %s ignored; use load or worker"%(role[:40],os.path.basename(path))); role=None
+            break
+    def keyed(k,src,o):
+        if role and k!="unknown": return "%s:%s"%(k,role),src+"+role",o
+        return k,src,o
+    if kind: return keyed(kind,"tag",(ol or kind.split(":")[0]=="vision"))
     hits=[k for k,rx in INFER if rx.search(txt)]
-    if len(hits)==1: return hits[0],"inferred",(ol or hits[0]=="vision")
+    if len(hits)==1: return keyed(hits[0],"inferred",(ol or hits[0]=="vision"))
     return "unknown","none",ol
+JOBMODEL={}   # v5.6.2: job path -> model name or None, filled by job_kind
+def job_model(txt):
+    """Model name from '# runner-model: <name>' in the first 30 lines, else from exactly one distinct "model": "..." literal in the script, else None."""
+    for l in txt.splitlines()[:30]:
+        m=MODEL_RE.match(l)
+        if m: return m.group(1)
+    lits=sorted(set(MODEL_LIT_RE.findall(txt)))
+    return lits[0] if len(lits)==1 else None
+def model_suffix(model):
+    """'@<first 12 hex of the digest>' from Ollama GET /api/tags; '@<model name>' (logged) when Ollama is unreachable or the model is not listed."""
+    try:
+        ms=json.loads(urllib.request.urlopen(urllib.request.Request(OLLAMA_TAGS,method="GET"),timeout=3).read()).get("models") or []
+    except Exception as e:
+        rlog("gpu model key: Ollama /api/tags unreachable (%s); key uses the model name %s"%(type(e).__name__,model)); return "@"+model.lower()
+    want=model.lower(); wants={want, want+":latest"} if ":" not in want.split("/")[-1] else {want}
+    for m in ms:
+        names={str(m.get("name") or "").lower(), str(m.get("model") or "").lower()}
+        if names & wants:
+            d=str(m.get("digest") or "").split(":")[-1].lower()
+            if re.fullmatch(r"[0-9a-f]{12,}",d): return "@"+d[:12]
+            break
+    rlog("gpu model key: model %s not found in Ollama /api/tags (or has no digest); key uses the model name"%model); return "@"+model.lower()
+FILEHASH={}   # v5.6.2: (path, size, mtime_ns) -> first 12 hex of the file's sha256
+def model_file_suffix(path,txt):
+    """'@<first 12 hex of sha256>' of the file named by '# runner-model-file: <path>' (first 30 lines), or '' when absent or unreadable (logged).
+    A relative path is taken from the job's folder. The hash is cached by path, size and mtime."""
+    mf=None
+    for l in txt.splitlines()[:30]:
+        m=MODELFILE_RE.match(l)
+        if m: mf=m.group(1).strip().strip('"').strip("'"); break
+    if not mf: return ""
+    fp=mf if os.path.isabs(mf) else os.path.join(os.path.dirname(os.path.abspath(path)),mf)
+    try:
+        st=os.stat(fp); ck=(fp,st.st_size,st.st_mtime_ns)
+        if ck not in FILEHASH:
+            h=hashlib.sha256()
+            with open(fp,"rb") as f:
+                for chunk in iter(lambda:f.read(1<<20),b""): h.update(chunk)
+            FILEHASH[ck]=h.hexdigest()[:12]
+        return "@"+FILEHASH[ck]
+    except Exception as e:
+        rlog("gpu model key: runner-model-file %s unreadable (%s); key has no model part"%(mf,type(e).__name__)); return ""
+def with_model(path,res,txt):
+    k=res[0]
+    if k=="unknown": return res
+    fs=model_file_suffix(path,txt)
+    if fs: return (k+fs,)+tuple(res[1:])
+    model=JOBMODEL.get(path)
+    tagged=any(MODEL_RE.match(l) for l in txt.splitlines()[:30])
+    if not (res[2] or tagged) or not model: return res
+    return (k+model_suffix(model),)+tuple(res[1:])
+def job_kind(path):
+    """v5.6.2: the base kind (with role), plus '@<model12>': the Ollama model digest (or its name) for an Ollama job, or the model file hash."""
+    try:
+        with open(path,encoding="utf-8",errors="replace") as f: txt=f.read(400000)
+    except Exception: txt=""
+    JOBMODEL[path]=job_model(txt)
+    return with_model(path,_job_kind_base(path),txt)
+def rec_vram(r):
+    """v5.6.2: a record's graphics-memory figure for reservations: the job's own increase (vram_delta_mb) when stored, else vram_mb."""
+    v=r.get("vram_delta_mb")
+    return float(v) if isinstance(v,(int,float)) else float(r.get("vram_mb",0))
 def p95(xs):
     xs=sorted(xs)
     if not xs: return 0.0
@@ -680,7 +777,7 @@ def kind_reserve(kind):
         runs=[r for r in k.get("runs",[]) if r.get("use")][-20:]
         bump=float(k.get("bump_mb",0)); rbump=float(k.get("ram_bump_mb",0))
     if not runs: return None
-    return (max(p95([r["vram_mb"] for r in runs]),256.0)+bump, max(p95([r.get("ram_mb",0) for r in runs]),0.0)+rbump)
+    return (max(p95([rec_vram(r) for r in runs]),256.0)+bump, max(p95([r.get("ram_mb",0) for r in runs]),0.0)+rbump)
 def blame_event(name,status):
     """Decide which running gpu job is blamed for an oom/spill/swap seen on <name>, once per run of <name>. Never raises."""
     try:
@@ -733,7 +830,7 @@ def check_suspect(kind,name,lp):
                 jobs+= [r.get("job") for r in last10]
             clean=[r for r in runs if r.get("use")][-20:]
             if len(clean)>=5:
-                peaks=[float(r.get("vram_mb",0)) for r in clean]; med=_median(peaks); mx=max(peaks)
+                peaks=[rec_vram(r) for r in clean]; med=_median(peaks); mx=max(peaks)
                 if med>0 and mx>1.5*med:
                     hi=max(clean,key=lambda r:float(r.get("vram_mb",0))); lo=min(clean,key=lambda r:float(r.get("vram_mb",0)))
                     reasons.append("clean solo peaks spread widely over its last %d clean solo runs: max %.2f GB (%s) > 1.5 x median %.2f GB (min %.2f GB, %s)"%(len(clean),mx/1024,hi.get("job"),med/1024,min(peaks)/1024,lo.get("job")))

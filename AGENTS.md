@@ -44,13 +44,14 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics card and exports
 
-- Run one local graphics-card job and one export at a time. The runner allows one resolve-lane job at a time, which covers Resolve exports. The runner admits gpu-lane jobs by measured graphics memory, as [Graphics-card admission and model jobs](#graphics-card-admission-and-model-jobs) explains. So one graphics-card job at a time is policy beyond that.
+- The runner's admission decides how many gpu-lane jobs run at once, as [Graphics-card admission and model jobs](#graphics-card-admission-and-model-jobs) explains. A load job followed by parallel worker jobs is the intended pattern for model work.
+- Run one Resolve export at a time. The runner allows one resolve-lane job at a time, which covers Resolve exports.
 - Never change a Resolve project or timeline while Resolve is exporting.
-- Scale local models to free graphics memory while the computer's owner is gaming. Policy.
+- Scale local models to free graphics memory while the computer's owner is gaming, with 1 or 2 workers. Policy.
 
 ## Graphics-card admission and model jobs
 
-The runner (`runner/job_runner.py`, v5.6.1) decides how many gpu-lane jobs run together from measured graphics memory.
+The runner (`runner/job_runner.py`, v5.6.2) decides how many gpu-lane jobs run together from measured graphics memory.
 
 ### Lanes and parallel gpu-lane jobs
 
@@ -63,11 +64,23 @@ The runner (`runner/job_runner.py`, v5.6.1) decides how many gpu-lane jobs run t
 
 A gpu-lane job's kind comes from `# runner-kind: <kind>` in its first 30 lines. Without that tag, the runner infers the kind from the script when exactly one known kind matches. Otherwise the kind is unknown. The runner keeps each kind's measurements in `gpu_kind_stats.json` beside the runner.
 
+Since v5.6.2, a job with `# runner-role: load` or `# runner-role: worker` in its first 30 lines is keyed as `<kind>:<role>`, so a load job and a worker job that share a kind tag keep separate measurements.
+
+Since v5.6.2, the kind key also includes the model, as `<kind tag>[:<role>]@<model12>`:
+
+- For an Ollama job, the model name comes from `# runner-model: <ollama model name>` in the first 30 lines. Without that tag, the runner takes the model name from a `"model": "..."` literal in the script when there is exactly one.
+- The runner reads that model's digest from Ollama `GET /api/tags`, which works without loading the model, and `model12` is the first 12 hex characters of the digest. When Ollama is unreachable or the model is not listed, `model12` is the model name instead, and the runner logs that.
+- For whisper, demucs or another model file, the job names the file with `# runner-model-file: <path>`. Then `model12` is the first 12 hex characters of the file's SHA-256 hash. The runner caches the hash by path, size and modification time, so it hashes each file only once.
+- Other jobs that do not use Ollama keep their current key.
+- The kind key includes the model digest, so a model swap or a new quantization starts fresh measurements. A new key starts unmeasured, so its first run is alone, as before.
+- Put every setting that changes memory use into the kind tag itself, for example `# runner-kind: vision:p4`.
+- The runner log and `gpu_kind_stats.json` show the full key. Older stats entries stay in the file, but the runner no longer uses them.
+
 When a gpu-lane job ends, the runner records the job's peak graphics-memory increase over the level at its start, and its peak system-memory increase. Since v5.6.1, the record of a job that uses Ollama is the same increase, with nothing added for a model that was already loaded.
 
 A clean solo run is a run with no other gpu-lane or resolve-lane job, exit 0, and no out-of-memory, spill, or swap error. A kind is unmeasured until it has one.
 
-For a measured kind, the reservation is the 95th percentile of its last 20 clean solo runs, plus any error bump (see [Errors, blame, and bumps](#errors-blame-and-bumps)). The graphics-memory reservation is at least 256 megabytes (MB).
+For a measured kind, the reservation is the 95th percentile of its last 20 clean solo runs, plus any error bump (see [Errors, blame, and bumps](#errors-blame-and-bumps)). Since v5.6.2, each record counts with the job's own increase, `vram_delta_mb`, when the record stores it, and with `vram_mb` otherwise. The graphics-memory reservation is at least 256 megabytes (MB).
 
 ### When a gpu-lane job starts
 
@@ -103,10 +116,96 @@ The runner flags a gpu-lane job as using Ollama when its script mentions `ollama
 
 ### Load jobs and worker jobs
 
-- A load job loads the model first, before any worker job needs it. The load job gives the model a short keep-alive (time to live), so Ollama unloads the model by itself soon after the worker jobs stop. The load job has its own kind, so its measurement captures the model's size.
-- Worker jobs use the model that the load job loaded, and they never load it themselves. Before each batch, a worker job checks that its model is loaded. When the model is not loaded, the worker job does nothing and exits cleanly (a no-op).
-- Worker jobs have their own kind, separate from the load job. Each kind's measurements then stay separate.
-- Splitting jobs into a load job and worker jobs is a convention for how jobs are written. The runner does not enforce it.
+The load job watches the model like this:
+
+- It polls Ollama `GET /api/ps` on port 11434 every few seconds. An `expires_at` that moved forward since the last poll means a worker job used the model.
+- While the model is in use, it re-sends the short `keep_alive`, so the model never expires in the middle of a wave.
+- After a set idle time with no use, for example 2m, it unloads the model with `keep_alive: 0` and exits 0. A startup grace period comes first, so the worker jobs have time to start.
+- The model therefore stays loaded exactly as long as worker jobs use it, with no gap where it expires early.
+- If the load job dies, the short `keep_alive` lets the model expire soon after. Worker jobs then exit 75, as in step 3.
+
+The role tags and exit code 75 are conventions for how jobs are written. The runner applies the role to the stats key, but it does not check that a job follows its role.
+
+Exit 75 has two uses: a worker job whose model is missing exits 75, and the runner ends a job held for Goose for 6h (Defer to Goose) with exit code 75 before it starts. Both mean the job didn't run and should be resubmitted. The runner gives exit 75 no special status.
+
+Follow this sequence for model work on Ollama:
+
+1. Submit a load job with `# runner-role: load` in its first 30 lines. It loads the model with a short `keep_alive` (time to live), then stays running and keeps the model loaded until it sees that no worker job uses the model. Its measurement captures the model's size under its own key, so the model size is never counted twice. While it runs, the load job holds the model's memory as its own reservation, which is the correct accounting.
+2. Once the model is loaded, submit the worker jobs with `# runner-role: worker` in their first 30 lines. Do not chain them with `# runner-after:` on the load job, because the load job ends only after the worker jobs are done.
+   - The worker jobs use the model the load job loaded and never load it themselves.
+   - Each worker job has its own kind, or the same kind with its distinct role, so its measurements stay separate from the load job.
+   - Every request a worker job sends to Ollama includes the same short `keep_alive` as the load job. Each request resets the model's `expires_at`, so the worker job's use shows up, and Ollama's default keep-alive does not override the short one.
+   - Before each batch, a worker job checks that its model is loaded.
+3. A worker job that finds its model not loaded exits with code 75 and does nothing else. The runner never uses a run with a non-zero exit as a measurement, and reports it as failed. A no-op run therefore cannot shrink the kind's reservation to a tiny value, and the skip is never silent.
+4. When worker jobs fail with code 75, run the load job again, then resubmit those worker jobs, so their work is not lost.
+5. Submit the worker jobs together. The runner's admission decides how many of them run in parallel, from their measured reservations.
+
+### Example jobs
+
+A load job:
+
+```python
+# runner-lane: gpu
+# runner-kind: vision-load
+# runner-role: load
+# runner-model: example-vision:latest
+# runner-rule: <rule> step <n>
+import json, sys, time, urllib.request
+OLLAMA, MODEL, KEEP = "http://127.0.0.1:11434", "example-vision:latest", "2m"
+POLL_S, IDLE_S, GRACE_S = 5, 120, 180
+
+def post(path, body):
+    req = urllib.request.Request(OLLAMA + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    return urllib.request.urlopen(req, timeout=600).read()
+
+def expires_at():
+    models = json.loads(urllib.request.urlopen(OLLAMA + "/api/ps", timeout=10).read()).get("models") or []
+    for m in models:
+        if MODEL in (m.get("name"), m.get("model")): return m.get("expires_at")
+    return None
+
+post("/api/generate", {"model": MODEL, "keep_alive": KEEP})   # load only, no prompt
+start = last_used = time.time(); seen = expires_at()
+while True:
+    time.sleep(POLL_S)
+    now, cur = time.time(), expires_at()
+    if cur is None: sys.exit(1)                               # the model is gone
+    if seen is not None and cur > seen:                       # a worker request moved expires_at forward
+        last_used = now
+        post("/api/generate", {"model": MODEL, "keep_alive": KEEP})
+        cur = expires_at()
+    seen = cur
+    if now - start > GRACE_S and now - last_used > IDLE_S:
+        post("/api/generate", {"model": MODEL, "keep_alive": 0})   # unload
+        sys.exit(0)
+```
+
+A worker job:
+
+```python
+# runner-lane: gpu
+# runner-kind: vision:p4
+# runner-role: worker
+# runner-model: example-vision:latest
+# runner-rule: <rule> step <n>
+import json, sys, urllib.request
+OLLAMA, MODEL, KEEP = "http://127.0.0.1:11434", "example-vision:latest", "2m"
+
+def model_loaded():
+    models = json.loads(urllib.request.urlopen(OLLAMA + "/api/ps", timeout=10).read()).get("models") or []
+    return any(MODEL in (m.get("name"), m.get("model")) for m in models)
+
+def ask(prompt, image_b64):
+    body = {"model": MODEL, "prompt": prompt, "images": [image_b64], "stream": False, "keep_alive": KEEP}
+    req = urllib.request.Request(OLLAMA + "/api/generate", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req, timeout=600).read())["response"]
+
+for batch in []:                       # replace with the job's own batches of images
+    if not model_loaded(): sys.exit(75)   # no model: do nothing else, the submitter reloads and resubmits
+    for image_b64 in batch:
+        print(ask("Describe the image.", image_b64))
+sys.exit(0)
+```
 
 ### Fixed in v5.6.1: the model size counted twice
 
@@ -116,7 +215,7 @@ A worker job starts with the model already loaded, so its increase is only its o
 
 Since v5.6.1, `gj_end` records only the job's own increase. Each record still keeps the model size loaded at the start, as `ollama_loaded_at_start_mb`, for information only.
 
-Records written before v5.6.1 keep their old values. A kind whose earlier records include the model size keeps a larger reservation until newer runs replace those records in its last 20 clean solo runs, or until the kind gets a new name.
+Records written before v5.6.1 still hold the model size in `vram_mb`, but they also store the job's own increase in `vram_delta_mb`. Since v5.6.2, the reservation uses `vram_delta_mb` whenever a record has it, so old records such as the 7.87 GB sample of `vision:p4` no longer inflate a reservation.
 
 ## Goose
 
