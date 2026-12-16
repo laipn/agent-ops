@@ -61,6 +61,16 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 - Do not propose a new tab for every minor update or when a background worker with no human conversation is enough.
 - Policy.
 
+## Human-facing messages
+
+- Lead every user-visible reply with one of these labels on its own first line (or as the first words):
+  - `STATUS:` — FYI only; no reply needed.
+  - `NEED YOU:` — blocked on a human decision or answer; wait.
+  - `DONE:` — deliverable finished; reply optional.
+- Do not bury a need-you ask inside a status paragraph. If both appear, put `NEED YOU:` first, then `STATUS:` for the rest.
+- Prefer one short labeled block over long prose. Policy.
+- Product UI collapsible/tool dropdowns cannot be color-coded or fully suppressed by agents. Minimize user-facing noise: don't paste huge tool dumps; keep STATUS lines short so the label is what they scan. Policy.
+
 ## Section use in large docs
 
 - When the main agent session or a helper works from a large skill or doc, over about 50,000 characters, it logs which sections it opens. A doc that size is too large to keep in context whole, so the agent reads it section by section. The log shows which sections are rarely needed.
