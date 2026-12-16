@@ -59,6 +59,9 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 - Propose early, as soon as the split is clear. Do not wait for the human to ask.
 - Keep short status, FAQ answers, and pure background worker reports that need no human steering in the current session.
 - Do not propose a new tab for every minor update or when a background worker with no human conversation is enough.
+- When a session or tab was opened for a bounded purpose (e.g. a gate decision, a one-shot land, a side investigation) and that purpose is done — landed, decided, or clearly abandoned — tell the human they can close that session/tab. Use a `DONE:` line that says so explicitly (e.g. `DONE: this tab's purpose is finished — you can close it.`).
+- Do not ask them to close the main ongoing coordinator thread.
+- Do not nag; one clear notice when the purpose completes is enough.
 - Policy.
 
 ## Human-facing messages
