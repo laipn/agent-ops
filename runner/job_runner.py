@@ -1,4 +1,31 @@
-# Hidden lane-based job runner v5.5.0.
+# Hidden lane-based job runner v5.6.0.
+# v5.6.0 (per the streamer 2026-12-16 03:05): NO DEFAULT COUNT CAP ON GPU JOBS. The gpu lane no longer stops at 3 running jobs by
+#    default. How many gpu jobs run at once is decided by the v5.4.0 admission checks: VRAM reservation (p95 of the last 20 clean solo
+#    runs + 1.5 GB), the RAM reserve + 2 GB check, the GPU/CPU busy gate (95% since v5.6.0), solo runs for unknown or unmeasured kinds and for OOM
+#    requeues, the 10 min fairness bound, and the Goose hold and preempt. A count cap applies only when RUNNER_GPU_MAX is set to a
+#    positive number in the runner's environment; unset, empty, 0 or unreadable means no cap. The gaming policy (scale local models to
+#    free graphics memory while the computer's owner is gaming) is unchanged. The resolve lane (one at a time) and the cpu lane (two at a
+#    time) are unchanged.
+#    BUSY GATE 95% (per the streamer 2026-12-16 03:08): while another gpu job runs, a queued gpu job starts only while GPU utilization
+#    and CPU busy are below 95% (was 90%). Both stay configurable with RUNNER_GPU_UTIL_MAX and RUNNER_CPU_MAX.
+#    OOM BLAME (per the streamer 2026-12-16 03:10): when an oom, spill or swap is flagged while 2 or more gpu jobs run, the runner blames
+#    the gpu job admitted last ("the last who entered broke the camel's back"): that job's kind gets the reservation bump, not the kind of
+#    the job that printed the error, unless the erroring job is itself the newest. The job that crashed is still requeued once: alone when
+#    it is the blamed (newest) job or ran alone, normally (not alone, its own reserve unchanged) when a newer gpu job is blamed. A job
+#    running alone blames itself. A still-running newest job is never killed. The blamed job and the reason are logged in runner.log and in
+#    the erroring job's "ERROR (runner)" lines, and recorded in the "why" field of the bump in gpu_kind_stats.json.
+#    KIND SUSPECT (per the streamer 2026-12-16 03:12): a kind whose estimate is consistently off is flagged as a likely misclassification
+#    (one runner-kind tag lumps jobs with different memory needs). A kind is suspect when it got 2 or more blame bumps within its last 10
+#    runs, or when its clean solo peaks over the last 20 runs (at least 5) spread widely: max > 1.5 x median. The runner writes
+#    "KIND SUSPECT (runner): <kind> ..." with the numbers and the jobs involved to runner.log and the job's log, sends it once per kind per
+#    day through the immediate notify path, and records it under the kind in gpu_kind_stats.json as "suspect": {"since", "reason"}.
+#    The message suggests splitting the tag with a :setting suffix (for example by model or resolution). Scheduling does not change for a
+#    suspect kind beyond what the bumps already do.
+#    BUMP FADE (per the streamer 2026-12-16 03:21): error bumps fade. After each clean solo run of a kind (exit 0, no oom, spill or
+#    swap), that kind's bump_mb and ram_bump_mb drop by 10% of the bump's size right after it was last raised, so a bump is gone after
+#    10 clean solo runs. A new bump resets the fade. A bump never goes below 0. Each fade step is logged in runner.log, and the fade
+#    steps stay in the bumps history in gpu_kind_stats.json. A fade never clears a KIND SUSPECT flag.
+# --- v5.5.3 notes below ---
 # v5.5.3: LOCAL CONFIG. Machine-specific values live in runner_local.json next to this file (never committed):
 #    notify_url (completion webhook), job_cwd, build_path, vod_work, and lane_prefixes (job-name prefix meanings, documentation only).
 #    Read once at startup. Without the file (or without notify_url) the runner sends no webhook call; paths fall back to the runner folder,
@@ -24,7 +51,7 @@
 #    to gpu_kind_stats.json next to this file (Ollama-backed kinds add the model VRAM already loaded on 11434 at start, so warm runs
 #    still count as a cold load). A kind's reserve = p95 of its last 20 clean solo runs + any error bump. A queued gpu job starts when
 #    reserve + 1.5 GB fits free VRAM minus what running jobs were promised but have not used yet, free RAM fits its RAM reserve + 2 GB,
-#    and GPU util / CPU are under 90% (only checked when another gpu job runs). Up to 3 gpu jobs at once. Unknown/unmeasured kinds run
+#    and GPU util / CPU are under 90% (95% since v5.6.0; only checked when another gpu job runs). Up to 3 gpu jobs at once (no default cap since v5.6.0). Unknown/unmeasured kinds run
 #    alone (old behaviour, "# runner-vram-gb" still sets their need). A job that cannot start is skipped and later ones may start, but
 #    once it has waited 10 min (RUNNER_GPU_STARVE_S) no later gpu job starts until it does. Goose preempt still applies. Errors: CUDA/
 #    system out-of-memory text in the job output or exit 0xC0000017 -> status "oom"; an Ollama model (11434 or 11435, GET /api/ps)
@@ -123,14 +150,20 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v5.5.3"
+VER="v5.6.0"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
 LOCKS=os.path.join(ROOT,"locks"); os.makedirs(LOCKS,exist_ok=True)
 HELDLOCK={}   # lock name -> job name holding it (this runner)
 LOCKJOB={}    # job name -> lock name
-LANE_LIMITS={"resolve":1,"gpu":int(os.environ.get("RUNNER_GPU_MAX") or 3),"cpu":2}
+def _gpu_cap():
+    """Optional gpu-lane count cap from RUNNER_GPU_MAX. None (no cap) when unset, empty, 0, negative or not a number."""
+    v=(os.environ.get("RUNNER_GPU_MAX") or "").strip()
+    try: n=int(v)
+    except Exception: return None
+    return n if n>0 else None
+LANE_LIMITS={"resolve":1,"gpu":_gpu_cap(),"cpu":2}
 # v5.5.0 rule tags
 BUILD_PATH=_cfg("build_path","RUNNER_BUILD_PATH",os.path.join(HOME_DIR,".selects","skills","stream-build","BUILD.md"))
 VOD_WORK=_cfg("vod_work","RUNNER_VOD_WORK",os.path.join(HOME_DIR,"VOD-work"))
@@ -528,12 +561,11 @@ def goose_preempt(name,lp,need_mb,vm):
         except Exception: pass
         return None
 # ---------------- v5.4.0 GPU admission control (VRAM reservation) ----------------
-GPU_MAX=int(os.environ.get("RUNNER_GPU_MAX") or 3)
 GPU_MARGIN_MB=float(os.environ.get("RUNNER_GPU_MARGIN_GB") or 1.5)*1024.0
 RAM_MARGIN_MB=float(os.environ.get("RUNNER_RAM_MARGIN_GB") or 2.0)*1024.0
 GPU_STARVE_S=float(os.environ.get("RUNNER_GPU_STARVE_S") or 600)
-GPU_UTIL_MAX=float(os.environ.get("RUNNER_GPU_UTIL_MAX") or 90)
-CPU_BUSY_MAX=float(os.environ.get("RUNNER_CPU_MAX") or 90)
+GPU_UTIL_MAX=float(os.environ.get("RUNNER_GPU_UTIL_MAX") or 95)   # v5.6.0: was 90
+CPU_BUSY_MAX=float(os.environ.get("RUNNER_CPU_MAX") or 95)   # v5.6.0: was 90
 SAMPLE_S=2.0
 STATS=os.path.join(RS,"gpu_kind_stats.json")
 OLLAMA_PS=("http://127.0.0.1:11434/api/ps","http://127.0.0.1:11435/api/ps")   # read only (GET)
@@ -551,6 +583,9 @@ JERR={}      # running job -> {status: message} flagged while it runs
 LOGOFF={}    # running job -> byte offset in its log where this run's output starts
 GWAIT={}     # queued gpu job -> first time it could not be admitted
 GPU_SAMPLES=[]
+BLAME={}     # erroring gpu job -> {"errors": set, "blamed", "bkind", "newest_self", "alone", "why"}
+SUSPECT_CTX={}  # job and log of the run whose end is being handled, for KIND SUSPECT lines
+BLAMED_RUNS={}  # blamed job -> its t0, so one bump per blamed run even when several jobs report the same event
 def load_stats():
     try:
         with open(STATS,encoding="utf-8") as f: s=json.load(f)
@@ -638,6 +673,84 @@ def kind_reserve(kind):
         bump=float(k.get("bump_mb",0)); rbump=float(k.get("ram_bump_mb",0))
     if not runs: return None
     return (max(p95([r["vram_mb"] for r in runs]),256.0)+bump, max(p95([r.get("ram_mb",0) for r in runs]),0.0)+rbump)
+def blame_event(name,status):
+    """Decide which running gpu job is blamed for an oom/spill/swap seen on <name>, once per run of <name>. Never raises."""
+    try:
+        with STATE:
+            b=BLAME.get(name)
+            if b is not None:
+                b["errors"].add(status); return b
+            running=[(k,g) for k,g in GJ.items() if k in RUN and RUN.get(k)=="gpu"]
+            names=[k for k,_ in running]
+            if name in GJ and name not in names: running.append((name,GJ[name])); names.append(name)
+            newest=max(running,key=lambda kg:(kg[1]["t0"],kg[0]))[0] if running else name
+            alone=len(running)<=1
+            if alone:
+                blamed=name; why="%s in %s; it ran alone, so it blames itself"%(status,name)
+            elif newest==name:
+                blamed=name; why="%s in %s; it is the gpu job admitted last of %d running (%s), so it blames itself"%(status,name,len(running),", ".join(sorted(names)))
+            else:
+                blamed=newest; why="%s in %s; blamed %s, the gpu job admitted last of %d running (%s)"%(status,name,newest,len(running),", ".join(sorted(names)))
+            bk=(GJ.get(blamed) or {}).get("kind")
+            bt0=(GJ.get(blamed) or {}).get("t0")
+            b={"errors":{status},"blamed":blamed,"bkind":bk,"bt0":bt0,"newest_self":blamed==name,"alone":alone,"why":why}
+            BLAME[name]=b
+        rlog("GPU BLAME %s: %s; blamed kind %s lane=gpu"%(name,why,bk))
+        return b
+    except Exception as e:
+        try: rlog("GPU BLAME %s failed: %s"%(name,type(e).__name__))
+        except Exception: pass
+        return None
+def _median(xs):
+    xs=sorted(xs); n=len(xs)
+    if not n: return 0.0
+    return xs[n//2] if n%2 else (xs[n//2-1]+xs[n//2])/2.0
+def check_suspect(kind,name,lp):
+    """Flag <kind> as a likely misclassification when its estimate is consistently off. Never raises; never changes scheduling."""
+    try:
+        if not kind or kind=="unknown": return
+        reasons=[]; jobs=[]
+        with STATS_LOCK:
+            k=STATS_MEM["kinds"].get(kind)
+            if not k: return
+            runs=k.get("runs",[])
+            last10=runs[-10:]
+            if last10:
+                t_from=last10[0].get("t","")
+                bumps=[b for b in k.get("bumps",[]) if str(b.get("t",""))>=t_from and "fade_step" not in b]
+            else: bumps=[b for b in k.get("bumps",[]) if "fade_step" not in b]
+            if len(bumps)>=2:
+                reasons.append("%d blame bumps within its last %d runs"%(len(bumps),len(last10)))
+                for b in bumps: jobs.append("bump %s"%b.get("t"))
+                jobs+= [r.get("job") for r in last10]
+            clean=[r for r in runs if r.get("use")][-20:]
+            if len(clean)>=5:
+                peaks=[float(r.get("vram_mb",0)) for r in clean]; med=_median(peaks); mx=max(peaks)
+                if med>0 and mx>1.5*med:
+                    hi=max(clean,key=lambda r:float(r.get("vram_mb",0))); lo=min(clean,key=lambda r:float(r.get("vram_mb",0)))
+                    reasons.append("clean solo peaks spread widely over its last %d clean solo runs: max %.2f GB (%s) > 1.5 x median %.2f GB (min %.2f GB, %s)"%(len(clean),mx/1024,hi.get("job"),med/1024,min(peaks)/1024,lo.get("job")))
+                    jobs+=[r.get("job") for r in clean]
+            if not reasons: return
+            reason="; ".join(reasons)
+            sus=k.get("suspect") or {}
+            since=sus.get("since") or time.strftime("%Y-%m-%d %H:%M:%S")
+            today=time.strftime("%Y-%m-%d")
+            notify=sus.get("notified_day")!=today
+            k["suspect"]={"since":since,"reason":reason}
+            if notify: k["suspect"]["notified_day"]=today
+            elif sus.get("notified_day"): k["suspect"]["notified_day"]=sus["notified_day"]
+        save_stats()
+        seen=[]; [seen.append(j) for j in jobs if j and j not in seen]
+        base=kind.split(":")[0]
+        msg="KIND SUSPECT (runner): %s looks misclassified: %s. Jobs: %s. Suggested fix: split the # runner-kind tag with a :setting suffix, e.g. %s:<model> or %s:<resolution>, so each setting gets its own estimate."%(kind,reason,", ".join(seen[:20]),base,base)
+        rlog(msg+" (job %s)"%name)
+        try:
+            with open(lp,"a",encoding="utf-8") as lf: lf.write(time.strftime("%H:%M:%S ")+msg+"\n")
+        except Exception: pass
+        if notify: notify_now(name,"gpu","kind_suspect",msg)
+    except Exception as e:
+        try: rlog("kind suspect check failed for %s: %s"%(kind,type(e).__name__))
+        except Exception: pass
 def raise_reserve(kind,why):
     if not kind or kind=="unknown": return
     cur=kind_reserve(kind)
@@ -645,7 +758,32 @@ def raise_reserve(kind,why):
         k=STATS_MEM["kinds"].setdefault(kind,{"runs":[]})
         add=max(2048.0,0.5*(cur[0] if cur else 0.0)); k["bump_mb"]=float(k.get("bump_mb",0))+add
         k.setdefault("bumps",[]).append({"t":time.strftime("%Y-%m-%d %H:%M:%S"),"why":why,"add_mb":round(add)})
+        k["bump_base_mb"]=float(k["bump_mb"]); k["ram_bump_base_mb"]=float(k.get("ram_bump_mb",0)); k["fade_steps"]=0
     save_stats(); rlog("gpu reserve for kind %s raised by %.1f GB (%s)"%(kind,add/1024,why))
+    check_suspect(kind,SUSPECT_CTX.get("job","?"),SUSPECT_CTX.get("lp",os.devnull))
+def fade_bumps(kind,name):
+    """One fade step after a clean solo run of <kind>. Never raises."""
+    try:
+        with STATS_LOCK:
+            k=STATS_MEM["kinds"].get(kind)
+            if not k: return None
+            b=max(0.0,float(k.get("bump_mb",0))); rb=max(0.0,float(k.get("ram_bump_mb",0)))
+            if b<=0 and rb<=0: return None
+            base=float(k.get("bump_base_mb") or b); rbase=float(k.get("ram_bump_base_mb") or rb)
+            steps=int(k.get("fade_steps",0))+1
+            nb=0.0 if steps>=10 else max(0.0,b-0.10*base)
+            nrb=0.0 if steps>=10 else max(0.0,rb-0.10*rbase)
+            if nb<1.0: nb=0.0
+            if nrb<1.0: nrb=0.0
+            k["bump_mb"]=nb; k["ram_bump_mb"]=nrb; k["fade_steps"]=steps
+            k.setdefault("bumps",[]).append({"t":time.strftime("%Y-%m-%d %H:%M:%S"),"why":"fade after clean solo run %s"%name,"fade_step":steps,
+                                             "bump_mb_before":round(b),"bump_mb_after":round(nb),"ram_bump_mb_before":round(rb),"ram_bump_mb_after":round(nrb)})
+            k["bumps"]=k["bumps"][-400:]
+        save_stats()
+        rlog("gpu bump fade %s kind=%s step %d/10 after clean solo run: bump %.2f -> %.2f GB, RAM bump %.2f -> %.2f GB"%(name,kind,steps,b/1024,nb/1024,rb/1024,nrb/1024))
+    except Exception as e:
+        try: rlog("gpu bump fade failed for %s: %s"%(kind,type(e).__name__))
+        except Exception: pass
 def ollama_spills():
     """Models on either Ollama whose size_vram < size (part of the model is on the CPU). Read only."""
     out=set()
@@ -674,6 +812,7 @@ def flag(name,lane,status,msg):
         if status in d: return
         d[status]=msg
     rlog("ERROR %s %s: %s lane=%s"%(status.upper(),name,msg,lane))
+    if lane=="gpu": blame_event(name,status)
     if status!="oom": notify_now(name,lane,status,msg); return
     with STATE: t0=(GJ.get(name) or {}).get("t0")
     def later():
@@ -760,7 +899,9 @@ def gj_end(name,lane,code,why,errs):
     with STATS_LOCK:
         k=STATS_MEM["kinds"].setdefault(g["kind"],{"runs":[]}); k.setdefault("runs",[]).append(rec); k["runs"]=k["runs"][-200:]
     save_stats()
+    if use: fade_bumps(g["kind"],name)
     res=kind_reserve(g["kind"])
+    check_suspect(g["kind"],name,os.path.join(LOGS,os.path.splitext(name)[0]+".log"))
     rlog("gpu measure %s kind=%s peak +%.2f GB VRAM (est %.2f GB incl. loaded Ollama model), +%.2f GB RAM, solo=%s used=%s -> reserve now %s lane=%s"%(name,g["kind"],d/1024,est/1024,r/1024,g["solo"],use,("%.2f GB VRAM / %.2f GB RAM"%(res[0]/1024,res[1]/1024)) if res else "unmeasured",lane))
     return g
 def gpu_monitor():
@@ -831,7 +972,8 @@ def try_reload():
     shutil.copyfile(PREV,SELF)
 def run_job(name,run,lane,to):
     base=os.path.splitext(name)[0]; lp=os.path.join(LOGS,base+".log"); code=-1
-    t0=time.time(); why=None; pref=notify_pref(run); errs={}; kind=None; requeue=False; off0=0
+    t0=time.time(); why=None; pref=notify_pref(run); errs={}; kind=None; requeue=False; off0=0; requeue_solo=True; blame=None
+    with STATE: BLAME.pop(name,None)
     try:
         with open(lp,"a",encoding="utf-8",errors="replace") as lf:
             lf.write(time.strftime("%H:%M:%S ")+"=== runner %s start %s (timeout %s s) ===\n"%(VER,name,to or "none"))
@@ -861,12 +1003,31 @@ def run_job(name,run,lane,to):
             except Exception: code=-1; lf.write("RUNNER ERROR %s\n"%traceback.format_exc())
             lf.flush(); LOGOFF.pop(name,None)
             errs=end_checks(name,lp,off0,code)
+            SUSPECT_CTX["job"]=name; SUSPECT_CTX["lp"]=lp
+            if errs and lane=="gpu":
+                with STATE: known=name in BLAME
+                if not known:
+                    for st in sorted(errs): blame_event(name,st)
             g=gj_end(name,lane,code,why,errs) if lane=="gpu" else None
             with STATE: GJ.pop(name,None)
             kind=g["kind"] if g else None
+            blame=None; requeue_solo=True
             if errs and lane=="gpu":
                 if g is None: kind=job_kind(run)[0]
-                raise_reserve(kind,"%s in %s"%("/".join(sorted(errs)),name))
+                with STATE: blame=BLAME.get(name)
+                if blame is None:
+                    with STATE: blame=BLAME.get(name)
+                if blame is None:
+                    raise_reserve(kind,"%s in %s"%("/".join(sorted(errs)),name))
+                else:
+                    key=(blame["blamed"],blame["bt0"])
+                    with STATE: already=key in BLAMED_RUNS
+                    if already:
+                        rlog("GPU BLAME %s: %s already took the bump for this run; no second bump lane=gpu"%(name,blame["blamed"]))
+                    else:
+                        with STATE: BLAMED_RUNS[key]=time.time()
+                        raise_reserve(blame["bkind"] or kind,"%s in %s; blamed %s (%s)"%("/".join(sorted(errs)),name,blame["blamed"],blame["why"]))
+                    requeue_solo=blame["newest_self"]
                 if g and g.get("requeue_run"):
                     with STATS_LOCK: STATS_MEM["requeued"].pop(name,None); STATS_MEM["solo"]=[x for x in STATS_MEM["solo"] if x!=name]
                     save_stats()
@@ -876,7 +1037,9 @@ def run_job(name,run,lane,to):
                 save_stats()
             for k in sorted(errs):
                 lf.write(time.strftime("%H:%M:%S ")+"ERROR (runner): %s: %s\n"%(k.upper(),errs[k]))
-            if requeue: lf.write(time.strftime("%H:%M:%S ")+"ERROR (runner): requeued once to run alone with no other gpu job\n")
+            if blame is not None:
+                lf.write(time.strftime("%H:%M:%S ")+"ERROR (runner): BLAME: %s\n"%blame["why"])
+            if requeue: lf.write(time.strftime("%H:%M:%S ")+("ERROR (runner): requeued once to run alone with no other gpu job\n" if requeue_solo else "ERROR (runner): requeued once to run normally (not alone), because the gpu job admitted last, %s, is blamed\n"%blame["blamed"]))
             lf.write(time.strftime("%H:%M:%S ")+"EXIT CODE %s\n"%code)
         dst=os.path.join(DONE,name)
         if os.path.exists(dst): os.remove(dst)
@@ -887,8 +1050,8 @@ def run_job(name,run,lane,to):
                 shutil.copyfile(dst,iq); os.utime(iq,(t0-3600,t0-3600))
                 with STATS_LOCK:
                     STATS_MEM["requeued"][name]=time.strftime("%Y-%m-%d %H:%M:%S")
-                    if name not in STATS_MEM["solo"]: STATS_MEM["solo"].append(name)
-                save_stats(); rlog("requeued %s once after OOM; it runs alone lane=%s"%(name,lane))
+                    if requeue_solo and name not in STATS_MEM["solo"]: STATS_MEM["solo"].append(name)
+                save_stats(); rlog("requeued %s once after OOM; it runs %s lane=%s"%(name,"alone" if requeue_solo else "normally (not alone), newer job %s is blamed"%blame["blamed"],lane))
     except Exception: rlog("run_job error %s: %s"%(name,traceback.format_exc().replace("\n"," | ")))
     finally:
         rlog("done %s exit %s lane=%s"%(name,code,lane))
@@ -939,7 +1102,7 @@ def schedule():
                 return
         else:
             if "exclusive" in running.values(): return
-            if sum(1 for v in running.values() if v==lane)>=LANE_LIMITS[lane]: ahead+=1; continue
+            if LANE_LIMITS[lane] is not None and sum(1 for v in running.values() if v==lane)>=LANE_LIMITS[lane]: ahead+=1; continue
             if goose!="owner" and (lane=="gpu" or (lane=="resolve" and heavy!="no")):
                 why=goose_hold_reason(name)
                 if why:
@@ -994,7 +1157,7 @@ def schedule():
         threading.Thread(target=run_job,args=(name,run,lane,to),daemon=False).start()
         WAITLOG.pop(name,None)
 threading.Thread(target=gpu_monitor,daemon=True).start()
-rlog("gpu admission on: up to %d gpu jobs, margin %.1f GB VRAM / %.1f GB RAM, starve bound %g s, stats %s (%d kinds measured)"%(LANE_LIMITS["gpu"],GPU_MARGIN_MB/1024,RAM_MARGIN_MB/1024,GPU_STARVE_S,STATS,len(STATS_MEM["kinds"])))
+rlog("gpu admission on: %s, margin %.1f GB VRAM / %.1f GB RAM, starve bound %g s, stats %s (%d kinds measured)"%(("count cap %d gpu jobs (RUNNER_GPU_MAX)"%LANE_LIMITS["gpu"]) if LANE_LIMITS["gpu"] else "no count cap on gpu jobs",GPU_MARGIN_MB/1024,RAM_MARGIN_MB/1024,GPU_STARVE_S,STATS,len(STATS_MEM["kinds"])))
 last_hb=0
 while True:
     try:

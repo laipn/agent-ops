@@ -44,7 +44,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics card and exports
 
-- Run one local graphics-card job and one export at a time. The runner allows one resolve-lane job at a time, which covers Resolve exports. The runner admits up to 3 gpu-lane jobs if free graphics memory and system memory allow. So one graphics-card job at a time is policy beyond that.
+- Run one local graphics-card job and one export at a time. The runner allows one resolve-lane job at a time, which covers Resolve exports. Since v5.6.0 the runner admits gpu-lane jobs by measured graphics-memory reservation, with no default limit on their number (a limit applies only when `RUNNER_GPU_MAX` is set), a second gpu-lane job starts only while graphics-card and processor use are below 95%, and when memory errors happen while several gpu-lane jobs run, the job admitted last is blamed. So one graphics-card job at a time is policy beyond that.
 - Never change a Resolve project or timeline while Resolve is exporting.
 - Scale local models to free graphics memory while the computer's owner is gaming. Policy.
 
