@@ -2,7 +2,7 @@
 
 Agent-operations rules, kept next to the code they govern.
 
-- `AGENTS.md`: the rules for working on the computer and the shared box. Each rule is marked as policy or as enforced by code.
+- `AGENTS.md`: the rules for working on the computer and the shared box. Each rule is marked as policy or as enforced by code. It also holds the policy for logging section use in large docs.
 - `runner/job_runner.py`: the hidden job runner (v5.5.3) that runs computer jobs.
 - `runner/templates/bp_unpack.py`: unpacks and verifies a staged zip.
 - `runner/templates/bp_push.py`: skeleton of a push job that pushes serially and fast-forward only.

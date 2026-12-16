@@ -53,6 +53,33 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 - For a usage analysis, total turns, tool calls, and run time per category from session logs, and always include the main agent's own turns as a `main` category.
 - Policy.
 
+## Section use in large docs
+
+- When the main agent session or a helper works from a large skill or doc, over about 50,000 characters, it logs which sections it opens. A doc that size is too large to keep in context whole, so the agent reads it section by section. The log shows which sections are rarely needed.
+- The main session passes this policy on in every helper brief. The log records `who`, so the tally can separate the main session from helpers.
+- For each section opened, one line goes into a local usage log, `<usage log folder>/section-reads.jsonl`. The log stays local and is never committed. Each line is JSON (JavaScript Object Notation).
+- Each line records these fields:
+  - `ts`: the time.
+  - `who`: `main`, or the helper's id.
+  - `task`: the task key.
+  - `work`: the work type, one of edit, build, check, or review.
+  - `section`: the section anchor.
+  - `kind`: one of rule, policy, recipe, diagram, changelog, glossary, editing, or other.
+  - `lines`: the line range.
+  - `used`: yes, no, or partly.
+  - `why`: a short note.
+- Logging schedule: the main session and helpers log sections on every run that reads the large doc, counting main and helper runs in the local log, until 100 such runs are logged. After that, they log only a 5% random sample of runs.
+- Ongoing quality check: on 5% of real edit runs, picked at random, the main session also starts a shadow helper. The shadow helper gets the same request but works from a slimmed copy of the doc. In that copy, bulky blocks such as recipes, changelogs and diagrams are replaced by one-line pointers to the full text. The shadow result is never pushed.
+- The main session scores both runs and appends the scores to a local results log, `<usage log folder>/slim-results.jsonl`, which is never committed. The scores are:
+  - scripted findings on each result;
+  - edit-check misses;
+  - how close the shadow diff is to the real run's diff;
+  - tool calls;
+  - time.
+- The main session tallies section use by section and by kind after the first 100 logged runs, and again at each full review. It then proposes moving rarely used material into separate files that are opened on demand. Each split proposal cites the shadow results.
+- The main session only proposes splits. The doc's owner decides, because some docs keep one source file by policy.
+- Policy, not enforced by code.
+
 ## Secrets
 
 - Never commit or print secrets. The runner reads its webhook signing secret from a file next to it at send time and never logs it.
