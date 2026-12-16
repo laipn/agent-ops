@@ -1,0 +1,1012 @@
+# Hidden lane-based job runner v5.5.0.
+# v5.5.3: LOCAL CONFIG. Machine-specific values live in runner_local.json next to this file (never committed):
+#    notify_url (completion webhook), job_cwd, build_path, vod_work, and lane_prefixes (job-name prefix meanings, documentation only).
+#    Read once at startup. Without the file (or without notify_url) the runner sends no webhook call; paths fall back to the runner folder,
+#    the user profile and generic defaults. Environment variables still override. No user name or webhook URL is hardcoded.
+# v5.5.2 (per Lai 2026-12-15 06:58 PT): "# runner-maintenance: yes" (doc pushes, repo unpacks and syncs, runner self-updates) is
+#    an accepted tag and is not a hand fix.
+# v5.5.0 (per Lai 2026-12-15 05:08): RULE TAGS (hand-fix detection). Every job declares, in its first 30 lines, one of:
+#    "# runner-rule: <BUILD rule heading or anchor> step <n>" (the job runs that BUILD rule and step as written),
+#    "# runner-readonly: yes" (the job changes no timeline, project or build record; exempt), or "# runner-handfix: <one-line reason>"
+#    (a deliberate hand fix). A job with none of these, a runner-rule with an empty rule or no step number, or a runner-rule naming a
+#    rule that is not a heading or anchor of the live BUILD copy (the installed BUILD copy, override
+#    RUNNER_BUILD_PATH), is a hand fix by definition. The runner never refuses or holds such a job: it starts it as before, and just
+#    after it starts appends one JSON line to <project run folder>\handfixes.jsonl when the project folder can be read off the job,
+#    else to jobs\handfixes.jsonl. Fields: id, time, job, lane, sha256 (of the job file), reason (untagged | unknown rule |
+#    bad rule tag | declared hand fix), detail, project. The project folder comes from "# runner-project: <folder under VOD-work>"
+#    or from exactly one VOD-work folder named in the job. verify_build.py fails "ready" while a record has no root-cause note in
+#    root-causes.jsonl. Tagging is read only after jobs\runner.log shows v5.5.0 started.
+# --- v5.4.0 notes below ---
+# v5.4.0 (per the streamer 2026-12-15 04:02, trial): GPU ADMISSION CONTROL replaces "one gpu job at a time". Each gpu-lane job has a kind:
+#    "# runner-kind: <kind>[:<setting>]" (vision, whisper, parakeet, demucs, diarization, other; e.g. vision:p4), else inferred from the
+#    script when exactly one of qwen-vl/llava, faster_whisper, parakeet, demucs, pyannote matches, else "unknown". While gpu jobs run, a
+#    monitor thread samples nvidia-smi (used VRAM, util), system RAM and CPU every 2 s; at the end the per-job peak VRAM/RAM delta is saved
+#    to gpu_kind_stats.json next to this file (Ollama-backed kinds add the model VRAM already loaded on 11434 at start, so warm runs
+#    still count as a cold load). A kind's reserve = p95 of its last 20 clean solo runs + any error bump. A queued gpu job starts when
+#    reserve + 1.5 GB fits free VRAM minus what running jobs were promised but have not used yet, free RAM fits its RAM reserve + 2 GB,
+#    and GPU util / CPU are under 90% (only checked when another gpu job runs). Up to 3 gpu jobs at once. Unknown/unmeasured kinds run
+#    alone (old behaviour, "# runner-vram-gb" still sets their need). A job that cannot start is skipped and later ones may start, but
+#    once it has waited 10 min (RUNNER_GPU_STARVE_S) no later gpu job starts until it does. Goose preempt still applies. Errors: CUDA/
+#    system out-of-memory text in the job output or exit 0xC0000017 -> status "oom"; an Ollama model (11434 or 11435, GET /api/ps)
+#    newly showing size_vram < size -> "spill"; RAM load >= 96% for 16 s -> "swap". Each writes "ERROR (runner): ..." to the job log
+#    and runner.log, pings the webhook at once (running=true) and again at the end with that status regardless of duration or
+#    "runner-notify: never", and raises that kind's reserve. A gpu job that ends non-zero with an OOM is requeued once to run alone.
+#    Nothing is ever killed for these; Goose and its Ollama are only read.
+# --- v5.3.1 notes below ---
+# v5.3.1 (per the streamer 2026-12-15 03:51): GOOSE PREEMPT. When a gpu-lane job, or a heavy resolve-lane job, needs more VRAM
+#    ("# runner-vram-gb", default 4) than is free, and Goose's Ollama (GET /api/ps on 11435) lists a model, Goose has been quiet for at
+#    least GOOSE_IDLE_MIN minutes (the same expires_at minus keep-alive reading Defer to Goose uses; never below 5), no "# runner-goose:
+#    owner" job is running and the job is not itself a Goose owner, the runner unloads that model with POST /api/generate
+#    {"model": <name>, "keep_alive": 0} on the same Ollama, waits up to 30 s for /api/ps to stop listing it, re-reads free VRAM and logs
+#    "GOOSE PREEMPT: unloaded <model>, idle <N>m, free <before>-><after> GB" in runner.log and the job's log. It never stops or kills the
+#    Goose app or its Ollama, never changes Goose settings, and never touches the job Ollama on 11434. If the unload fails it logs that and
+#    falls back to the existing VRAM wait. A failed attempt is not retried for the same job for 60 s.
+# --- v5.3.0 notes below ---
+# v5.3.0 (per the streamer 2026-12-15 03:47): COMPLETION NOTIFY. When a job's run ends (done, failed, timeout or cancelled) and it ran for
+#    NOTIFY_MIN_S seconds or more (default 120, env RUNNER_NOTIFY_MIN_S), or its first 30 lines carry "# runner-notify: always", the runner
+#    POSTs JSON {job, lane, exit, status, duration_s, log, finished_at} to NOTIFY_URL (env RUNNER_NOTIFY_URL). "# runner-notify: never"
+#    suppresses it. The body is signed Stripe-style: X-Runner-Signature: t=<unix s>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>, with
+#    the secret read at send time from runner_webhook_secret next to this file (never logged). Sent on a daemon thread, 10 s timeout,
+#    2 retries; the outcome is one line in runner.log and never affects job handling or the runner loop. Standard library only.
+# --- v5.2.1 notes below ---
+# v5.2.1 (per the streamer 2026-12-14 13:54): the Goose hold ends once Goose has been quiet for a while, not only when its model unloads after the
+#    30 minute keep-alive. A loaded model holds gpu and resolve jobs only while its last activity was less than GOOSE_IDLE_MIN minutes ago
+#    (default 5; 0 = never hold for a loaded model). Last activity = the model's expires_at from /api/ps minus the 30 minute keep-alive
+#    Goose uses (GOOSE_KEEPALIVE_MIN, default 30), the same reading as gpu_free_gate_1321. When expires_at is missing or unreadable, a
+#    loaded model counts as active (hold). A running "# runner-goose: owner" job still holds as before.
+# --- v5.2 notes below ---
+# v5.2 adds DEFER TO GOOSE (per the streamer 2026-12-14, BUILD #quirk-defer-goose). Goose and BUILD's GPU work share one card. Before it starts a
+#    gpu-lane job, or a resolve-lane job unless that job says "# runner-heavy: no", the runner asks Goose's Ollama (GET
+#    http://127.0.0.1:11435/api/ps, override with RUNNER_GOOSE_PS_URL) what is loaded. While a model is loaded, or while a running job that
+#    carries "# runner-goose: owner" (a job that drives Goose itself) is in progress, the job stays in the inbox, takes no place in its lane
+#    and holds back no job in another lane. The check is repeated every 20 s (RUNNER_GOOSE_POLL), a hold is logged in jobs\runner.log and
+#    in the job's log, and the job starts by itself once the model is gone. A job held for 6 h (RUNNER_GOOSE_MAX_HOLD) is not started: its log
+#    says why, it ends with EXIT CODE 75 and moves to jobs\done, so a "# runner-after:" chain stops behind it. A job with
+#    "# runner-goose: owner" is exempt from the hold. The runner only ever sends GET /api/ps to Goose's Ollama: it never unloads, stops or
+#    kills Goose's model, its Ollama or the Goose app. If the Ollama on 11435 does not answer, nothing is held (the check fails open).
+#    Cancel files and timeouts work on held jobs as before.
+# --- v5.1 notes below ---
+# v5.1 adds NAMED LOCKS: "# runner-lock: <name>" (for example repo-clone) in a job's first 30 lines. A job that names a lock starts only
+#    when no running job holds that lock, in whatever lane. While the lock is held the job stays in the inbox and takes no place in its
+#    lane, and it holds back no other job except an untagged job queued after it. The runner holds the lock for the job from the moment it
+#    starts until its run ends, however it ends (done, failed, timeout or cancelled), so a lock is never left behind by a job that stopped.
+#    A lock file jobs\locks\runner-<name>.lock shows who holds it (pid of the job's runner, job name); a file left by a runner that is gone
+#    is stale and is removed when the lock is next checked.
+# --- v5 notes below ---
+# v5 adds CHAINS: "# runner-after: <job file name>" in a job's first 30 lines. The job waits in the inbox while that job is queued or
+#    running, then starts (in its own lane, as usual) only if that job's latest run ended with EXIT CODE 0. If it ended any other way,
+#    was cancelled, or never ran, the waiting job is moved to jobs\held with the reason in its log and in runner.log, so a broken chain
+#    stops instead of running on stale results. Submit the chain together, the earlier job first. A waiting job holds back no other job,
+#    not even when it is untagged. (per the streamer 2026-12-14, BUILD "Job lanes on the editor's PC")
+# --- v4 notes below ---
+# Hidden lane-based job runner v4. Scans jobs\inbox for *.py / *.ps1 and runs jobs in PARALLEL LANES (shared queue of jobs).
+# .py jobs run under the venv's python.exe with CREATE_NO_WINDOW and the jobs\site sitecustomize guard; .ps1 jobs in hidden powershell.
+# v4 adds LANES, picked by a header line in the job's first 30 lines:   # runner-lane: resolve | gpu | cpu
+#    resolve : anything driving the Resolve scripting API; one at a time.
+#    gpu     : CUDA work (whisper, pyannote, demucs, ollama, vision); one at a time. Before it starts the runner checks free VRAM
+#              with nvidia-smi (hidden); "# runner-vram-gb: N" sets the need (default 4). Not enough free -> it waits and logs the wait
+#              (nobody's model is ever unloaded).
+#    cpu     : ffmpeg analysis, downloads, file ops; up to 2 at a time.
+#    (none)  : "exclusive": starts only when it is first in the queue and every lane is idle, and blocks all other jobs while it runs,
+#              so untagged jobs behave exactly as under v3.
+#  Different lanes run at the same time. Inside a lane jobs start in file-time order. An exclusive job is a barrier: jobs queued after it
+#  wait for it, jobs queued before it start first. Per-job "# runner-timeout: <s>" (default 7200, 0 = none) and cancel files still work.
+#  Log format is unchanged (jobs\logs\<job>.log ends with "EXIT CODE n"); runner.log start/done lines end with "lane=<lane>".
+# v3 features kept:
+#  * cancel: create jobs\cancel\<job name> (with or without extension). A running job gets its whole process tree killed
+#    (taskkill /T /F, hidden); a job still waiting in inbox is skipped. The cancel file is consumed.
+#  * self-reload: drop %RUNNER_HOME%\job_runner_next.py. The runner stops starting new jobs, waits until EVERY lane is idle,
+#    compiles it, installs it as job_runner.py (old copy kept as job_runner_prev.py), starts it hidden with --handoff and exits once the new
+#    one holds the lock. Jobs still in inbox are picked up by the new runner.
+import os,sys,time,shutil,subprocess,traceback,re,py_compile,threading,json,urllib.request,datetime,hmac,hashlib
+IS_NT=(os.name=="nt")
+if IS_NT: import ctypes
+RS=os.environ.get("RUNNER_HOME") or os.path.dirname(os.path.abspath(__file__)); ROOT=os.path.join(RS,"jobs")
+HELD=os.path.join(ROOT,"held"); INBOX=os.path.join(ROOT,"inbox"); RUNNING=os.path.join(ROOT,"running"); DONE=os.path.join(ROOT,"done"); LOGS=os.path.join(ROOT,"logs"); SITE=os.path.join(ROOT,"site"); CANCEL=os.path.join(ROOT,"cancel")
+for d in (ROOT,INBOX,RUNNING,DONE,LOGS,SITE,CANCEL,HELD): os.makedirs(d,exist_ok=True)
+RL=os.path.join(ROOT,"runner.log"); LOCK=os.path.join(ROOT,"runner.lock"); SELF=os.path.join(RS,"job_runner.py"); NEXT=os.path.join(RS,"job_runner_next.py"); PREV=os.path.join(RS,"job_runner_prev.py")
+CNW=0x08000000 if IS_NT else 0; NPG=0x00000200 if IS_NT else 0
+PY=os.path.join(RS,".venv","Scripts","python.exe") if IS_NT else sys.executable
+PSH=r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+LOCAL_CONFIG=os.path.join(RS,"runner_local.json")
+def _load_local():
+    try:
+        with open(LOCAL_CONFIG,encoding="utf-8-sig") as f: d=json.load(f)
+        return d if isinstance(d,dict) else {}
+    except Exception: return {}
+LOCAL=_load_local()
+def _cfg(key,env,default):
+    v=os.environ.get(env)
+    if v: return v
+    v=LOCAL.get(key)
+    return v if isinstance(v,str) and v.strip() else default
+HOME_DIR=os.path.expanduser("~")
+JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
+DEFAULT_TIMEOUT=7200
+VER="v5.5.3"
+NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
+NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
+NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
+LOCKS=os.path.join(ROOT,"locks"); os.makedirs(LOCKS,exist_ok=True)
+HELDLOCK={}   # lock name -> job name holding it (this runner)
+LOCKJOB={}    # job name -> lock name
+LANE_LIMITS={"resolve":1,"gpu":int(os.environ.get("RUNNER_GPU_MAX") or 3),"cpu":2}
+# v5.5.0 rule tags
+BUILD_PATH=_cfg("build_path","RUNNER_BUILD_PATH",os.path.join(HOME_DIR,".selects","skills","stream-build","BUILD.md"))
+VOD_WORK=_cfg("vod_work","RUNNER_VOD_WORK",os.path.join(HOME_DIR,"VOD-work"))
+# DRAFT (not deployed), BUILD "Executing a rule": shared kept-script cache beside the installed BUILD copy
+RULE_SCRIPTS=os.environ.get("RUNNER_RULE_SCRIPTS") or os.path.join(os.path.dirname(BUILD_PATH),"rule-scripts")
+RULE_SCRIPT_ENFORCE=os.environ.get("RUNNER_RULE_SCRIPT_ENFORCE")=="1"  # off while the section is work in progress: shadow log only
+HF_GLOBAL=os.path.join(ROOT,"handfixes.jsonl")
+HFLOCK=threading.Lock()
+DEFAULT_VRAM_GB=4.0
+HANDOFF="--handoff" in sys.argv
+RLOCK=threading.Lock(); STATE=threading.Lock()
+RUN={}   # job name -> lane, for jobs currently running
+RPID={}  # job name -> pid of the job process
+GOOSE_OWN=set()   # names of running jobs that carry "# runner-goose: owner"
+GOOSE_PS=os.environ.get("RUNNER_GOOSE_PS_URL") or "http://127.0.0.1:11435/api/ps"
+GOOSE_POLL=float(os.environ.get("RUNNER_GOOSE_POLL") or 20)
+GOOSE_MAX_HOLD=float(os.environ.get("RUNNER_GOOSE_MAX_HOLD") or 6*3600)
+GOOSE_IDLE_MIN=float(os.environ.get("GOOSE_IDLE_MIN") or 5) if os.environ.get("GOOSE_IDLE_MIN") not in (None,"") else 5.0
+GOOSE_KEEPALIVE_MIN=float(os.environ.get("GOOSE_KEEPALIVE_MIN") or 30)
+GOOSE_CACHE={"t":0.0,"models":[],"err":None,"errlogged":None,"idle":None}
+HOLD0={}   # job name -> time it was first held for Goose
+def rlog(m):
+    with RLOCK:
+        with open(RL,"a",encoding="utf-8") as f: f.write(time.strftime("%Y-%m-%d %H:%M:%S ")+m+"\n")
+def alive(pid):
+    if IS_NT:
+        h=ctypes.windll.kernel32.OpenProcess(0x1000,False,pid)
+        if not h: return False
+        code=ctypes.c_ulong(); ctypes.windll.kernel32.GetExitCodeProcess(h,ctypes.byref(code)); ctypes.windll.kernel32.CloseHandle(h)
+        return code.value==259
+    try: os.kill(pid,0); return True
+    except Exception: return False
+def lockpid():
+    try: return open(LOCK).read().strip()
+    except Exception: return ""
+oldpid=None
+if os.path.exists(LOCK):
+    try: oldpid=int(lockpid())
+    except Exception: pass
+    if oldpid and oldpid!=os.getpid() and alive(oldpid) and not HANDOFF: rlog("another runner alive pid %d; exiting"%oldpid); sys.exit(0)
+open(LOCK,"w").write(str(os.getpid())); rlog("runner %s started pid %d exe %s handoff=%s (old pid %s) lanes=%s"%(VER,os.getpid(),sys.executable,HANDOFF,oldpid,LANE_LIMITS))
+rlog("local config %s: %s; lane prefixes %d"%(LOCAL_CONFIG,"loaded" if LOCAL else "missing (no webhook unless RUNNER_NOTIFY_URL is set)",len(LOCAL.get("lane_prefixes") or {}) if isinstance(LOCAL.get("lane_prefixes"),dict) else 0))
+if NOTIFY_URL: rlog("notify on: jobs running >= %g s or tagged '# runner-notify: always' POST to the bot webhook (signed; secret file %s)"%(NOTIFY_MIN_S,"present" if os.path.exists(NOTIFY_SECRET) else "MISSING"))
+else: rlog("notify off: no notify_url in local config")
+if HANDOFF and oldpid and oldpid!=os.getpid():
+    for _ in range(40):
+        if not alive(oldpid): break
+        time.sleep(3)
+    rlog("handoff complete; old runner pid %s alive=%s; %s now live"%(oldpid,alive(oldpid),VER))
+env=dict(os.environ); env["PYTHONPATH"]=SITE+(os.pathsep+env["PYTHONPATH"] if env.get("PYTHONPATH") else ""); env["GIT_PAGER"]="cat"; env["PYTHONUNBUFFERED"]="1"; env["PYTHONUTF8"]="1"; env["GIT_TERMINAL_PROMPT"]="0"; env["GCM_INTERACTIVE"]="never"
+def header(path):
+    """Return (timeout, lane, vram_gb, bad_lane, after, lock, goose, heavy) from the first 30 lines."""
+    to=DEFAULT_TIMEOUT; lane="exclusive"; vram=DEFAULT_VRAM_GB; bad=None; after=None; lock=None; goose=None; heavy=None
+    try:
+        with open(path,encoding="utf-8",errors="replace") as f:
+            for i,l in enumerate(f):
+                if i>=30: break
+                m=re.match(r"\s*#\s*runner-timeout\s*:\s*(\d+)",l)
+                if m: to=int(m.group(1))
+                m=re.match(r"\s*#\s*runner-lane\s*:\s*([A-Za-z]+)",l)
+                if m:
+                    v=m.group(1).lower()
+                    if v in LANE_LIMITS or v=="exclusive": lane=v
+                    else: bad=v
+                m=re.match(r"\s*#\s*runner-after\s*:\s*(\S+)",l)
+                if m: after=m.group(1).strip()
+                m=re.match(r"\s*#\s*runner-lock\s*:\s*([A-Za-z0-9_.-]+)",l)
+                if m: lock=m.group(1).strip()
+                m=re.match(r"\s*#\s*runner-goose\s*:\s*([A-Za-z]+)",l)
+                if m: goose=m.group(1).lower()
+                m=re.match(r"\s*#\s*runner-heavy\s*:\s*([A-Za-z]+)",l)
+                if m: heavy=m.group(1).lower()
+                m=re.match(r"\s*#\s*runner-vram-gb\s*:\s*([0-9.]+)",l)
+                if m:
+                    try: vram=float(m.group(1))
+                    except Exception: pass
+    except Exception: pass
+    return to,lane,vram,bad,after,lock,goose,heavy
+# ---- v5.5.0 rule tags (hand-fix detection) ----
+def _slug(h):
+    return re.sub(r'[^a-z0-9 -]','',h.strip().lower()).replace(' ','-')
+def _norm(x):
+    return " ".join(re.sub(r'[^a-z0-9]+',' ',(x or "").lower()).split())
+def build_rules():
+    """Set of normalized names (heading text, heading slug, anchor ids) of the live BUILD copy, or None when it can't be read."""
+    try:
+        with open(BUILD_PATH,encoding="utf-8",errors="replace") as f: t=f.read()
+    except Exception: return None
+    names=set()
+    for l in t.splitlines():
+        m=re.match(r'^#{1,6} (.*)',l)
+        if m:
+            h=re.sub(r'<[^>]+>','',m.group(1)).strip()
+            names.add(_norm(h)); names.add(_norm(_slug(h)))
+    for a in re.findall(r'<a id="([^"]+)"',t): names.add(_norm(a))
+    names.discard("")
+    return names
+def rule_tags(path):
+    """(rule, step, readonly, handfix, saw runner-rule, maintenance) from the first 30 lines of the job."""
+    rule=None; step=None; ro=False; hf=None; seen_rule=False; mt=False
+    try:
+        with open(path,encoding="utf-8",errors="replace") as f:
+            for i,l in enumerate(f):
+                if i>=30: break
+                m=re.match(r"\s*#\s*runner-rule\s*:(.*)$",l)
+                if m and not seen_rule:
+                    seen_rule=True; v=m.group(1).strip()
+                    ms=re.search(r"\s+step\s+(\d+)\s*$",v,re.I)
+                    if ms: step=int(ms.group(1)); v=v[:ms.start()].strip()
+                    rule=v.strip('"\'` ')
+                m=re.match(r"\s*#\s*runner-readonly\s*:\s*([A-Za-z]+)",l)
+                if m and m.group(1).lower() in ("yes","true"): ro=True
+                m=re.match(r"\s*#\s*runner-handfix\s*:(.*)$",l)
+                if m and hf is None: hf=m.group(1).strip()
+                m=re.match(r"\s*#\s*runner-maintenance\s*:\s*([A-Za-z]+)",l)
+                if m and m.group(1).lower() in ("yes","true"): mt=True
+    except Exception: pass
+    return rule,step,ro,hf,seen_rule,mt
+def job_project(path):
+    """The project run folder name under VOD-work that the job names, or None."""
+    try:
+        with open(path,encoding="utf-8",errors="replace") as f: t=f.read()
+    except Exception: return None
+    m=re.search(r"(?m)^\s*#\s*runner-project\s*:\s*(.+?)\s*$","\n".join(t.splitlines()[:30]))
+    if m: return os.path.basename(m.group(1).strip().strip('"\'').rstrip("\\/"))
+    found=set()
+    for mm in re.finditer(r"VOD-work[\\\\/]+([^\\\\/\"'\r\n]+)",t):
+        n=mm.group(1).strip()
+        if n and os.path.isdir(os.path.join(VOD_WORK,n)): found.add(n)
+    return found.pop() if len(found)==1 else None
+def classify(path):
+    """None when the job is tagged properly or read-only, else (reason, detail)."""
+    rule,step,ro,hf,seen,mt=rule_tags(path)
+    if hf: return ("declared hand fix",hf)
+    if ro or mt: return None
+    if not seen: return ("untagged","no runner-rule, runner-readonly, runner-maintenance or runner-handfix line in the first 30 lines")
+    if not rule or step is None: return ("bad rule tag","runner-rule %r has %s"%(rule,"no rule name" if not rule else "no step number"))
+    names=build_rules()
+    if names is None: return ("unknown rule","runner-rule %r step %d: the live BUILD copy %s could not be read"%(rule,step,BUILD_PATH))
+    if _norm(rule) not in names: return ("unknown rule","runner-rule %r step %d names no heading or anchor of %s"%(rule,step,BUILD_PATH))
+    return None
+def log_handfix(name,path,lane):
+    """Append a hand-fix record when the job is not tagged properly. Never raises and never stops the job."""
+    try:
+        c=classify(path)
+        if c is None: return
+        reason,detail=c
+        h=hashlib.sha256(open(path,"rb").read()).hexdigest()
+        proj=job_project(path)
+        folder=os.path.join(VOD_WORK,proj) if proj else None
+        if folder and os.path.isdir(folder): dest=os.path.join(folder,"handfixes.jsonl")
+        else: dest=HF_GLOBAL
+        now=datetime.datetime.now().astimezone()
+        rid="hf-%s-%s-%s"%(now.strftime("%Y%m%d%H%M%S"),h[:8],os.path.splitext(name)[0][:40])
+        rec={"id":rid,"time":now.isoformat(timespec="seconds"),"job":name,"lane":lane,"sha256":h,"reason":reason,"detail":detail,"project":proj,"runner":VER}
+        with HFLOCK:
+            with open(dest,"a",encoding="utf-8") as f: f.write(json.dumps(rec,ensure_ascii=False)+"\n")
+        rlog("hand fix %s: %s (%s) id=%s logged to %s lane=%s"%(name,reason,detail,rid,dest,lane))
+    except Exception as e:
+        try: rlog("hand-fix logging failed for %s: %s: %s"%(name,type(e).__name__,e))
+        except Exception: pass
+def check_rule_script(name,path,lane):
+    r"""DRAFT: a job tagged runner-rule must be the kept, validated script for its rule's current section hash.
+    Reasons: no kept script | script differs from kept script | kept script not validated | kept script changed on disk.
+    Never raises and never stops the job. Shadow mode (default) writes jobs\rule-script-shadow.jsonl;
+    enforce mode writes the project's handfixes.jsonl, so verify_build's hand fix gate sees it."""
+    try:
+        sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
+        import rule_script_cache as rsc
+        rule,step,ro,hf,seen,_mt=rule_tags(path)
+        if ro or hf or not seen or not rule: return
+        try:
+            with open(BUILD_PATH,encoding="utf-8",errors="replace") as f: bt=f.read()
+        except Exception: return
+        c=rsc.check_job(path,rule,bt,RULE_SCRIPTS)
+        if c is None: return
+        reason,detail=c
+        h=hashlib.sha256(open(path,"rb").read()).hexdigest()
+        proj=job_project(path)
+        now=datetime.datetime.now().astimezone()
+        rec={"id":"rs-%s-%s"%(now.strftime("%Y%m%d%H%M%S"),h[:8]),"time":now.isoformat(timespec="seconds"),"job":name,"lane":lane,"sha256":h,"reason":reason,"detail":detail,"rule":rule,"project":proj,"runner":VER}
+        if RULE_SCRIPT_ENFORCE:
+            folder=os.path.join(VOD_WORK,proj) if proj else None
+            dest=os.path.join(folder,"handfixes.jsonl") if folder and os.path.isdir(folder) else HF_GLOBAL
+        else: dest=os.path.join(ROOT,"rule-script-shadow.jsonl")
+        with HFLOCK:
+            with open(dest,"a",encoding="utf-8") as f: f.write(json.dumps(rec,ensure_ascii=False)+"\n")
+        rlog("rule script %s: %s (%s) logged to %s"%(name,reason,detail,dest))
+    except Exception as e:
+        try: rlog("rule script check failed for %s: %s: %s"%(name,type(e).__name__,e))
+        except Exception: pass
+def lock_free(lock):
+    """True when no running job holds <lock>. A lock file whose runner is gone is stale and removed."""
+    with STATE:
+        if lock in HELDLOCK: return False, HELDLOCK[lock]
+    lf=os.path.join(LOCKS,"runner-%s.lock"%lock)
+    if os.path.exists(lf):
+        try: parts=open(lf,encoding="utf-8").read().strip().split("|"); pid=int(parts[0]); who=parts[1] if len(parts)>1 else "?"
+        except Exception: pid=0; who="?"
+        if pid and pid!=os.getpid() and alive(pid): return False, who
+        try: os.remove(lf); rlog("removed stale lock %s left by %s (runner pid %s is gone)"%(lock,who,pid))
+        except Exception: pass
+    return True, None
+def take_lock(lock,name):
+    with STATE: HELDLOCK[lock]=name; LOCKJOB[name]=lock
+    try: open(os.path.join(LOCKS,"runner-%s.lock"%lock),"w",encoding="utf-8").write("%d|%s"%(os.getpid(),name))
+    except Exception: pass
+def free_lock(name):
+    with STATE: lock=LOCKJOB.pop(name,None); HELDLOCK.pop(lock,None) if lock else None
+    if lock:
+        try: os.remove(os.path.join(LOCKS,"runner-%s.lock"%lock))
+        except Exception: pass
+        rlog("lock %s released by %s"%(lock,name))
+def jbase(n):
+    n=os.path.basename(n.strip().strip('"').strip("'"))
+    return n[:-3] if n.lower().endswith(".py") else (n[:-4] if n.lower().endswith(".ps1") else n)
+def last_exit(base):
+    """The way the latest run of a job ended, from its log: '0', another code, 'cancelled', or None when it never ran."""
+    lp=os.path.join(LOGS,base+".log")
+    if not os.path.exists(lp): return None
+    try:
+        with open(lp,"rb") as f:
+            sz=os.path.getsize(lp); f.seek(max(0,sz-20000)); t=f.read().decode("utf-8","replace")
+    except Exception: return None
+    res=None
+    for l in t.splitlines():
+        m=re.search(r"EXIT CODE (.*)$",l)
+        if m: res=m.group(1).strip()
+        elif "CANCELLED before start" in l: res="cancelled"
+    return res
+def hold(name,src,lp,why):
+    dst=os.path.join(HELD,name)
+    if os.path.exists(dst): os.remove(dst)
+    shutil.move(src,dst)
+    with open(lp,"a",encoding="utf-8") as lf: lf.write(time.strftime("%H:%M:%S ")+"HELD before start (runner-after): %s; moved to jobs\\held\n"%why)
+    rlog("held %s: %s"%(name,why))
+def cancel_hit(name):
+    base=os.path.splitext(name)[0]
+    for c in (name,base,name+".txt",base+".txt"):
+        cp=os.path.join(CANCEL,c)
+        if os.path.exists(cp):
+            try: os.remove(cp)
+            except Exception: pass
+            return True
+    return False
+def kill_tree(pid):
+    if not IS_NT:
+        try:
+            import signal; os.killpg(pid,signal.SIGKILL); return (0,"killpg")
+        except Exception as e: return (1,str(e))
+    r=subprocess.run(["taskkill","/T","/F","/PID",str(pid)],capture_output=True,text=True,creationflags=CNW,stdin=subprocess.DEVNULL)
+    return (r.returncode,(r.stdout+r.stderr).strip().replace("\r","").replace("\n"," | ")[-600:])
+def smi_path():
+    for p in (shutil.which("nvidia-smi"),r"C:\Windows\System32\nvidia-smi.exe",r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe"):
+        if p and os.path.exists(p): return p
+    return None
+def vram_mb():
+    """(free_mb, total_mb) of the GPU with most free memory, or None when it can't be read."""
+    fake=os.environ.get("RUNNER_FAKE_VRAM_FREE_MB")
+    if fake: return (float(fake),float(os.environ.get("RUNNER_FAKE_VRAM_TOTAL_MB","24000")))
+    p=smi_path()
+    if not p: return None
+    try:
+        r=subprocess.run([p,"--query-gpu=memory.free,memory.total","--format=csv,noheader,nounits"],capture_output=True,text=True,timeout=20,creationflags=CNW,stdin=subprocess.DEVNULL)
+        best=None
+        for l in r.stdout.strip().splitlines():
+            a=[x.strip() for x in l.split(",")]
+            if len(a)>=2:
+                v=(float(a[0]),float(a[1]))
+                if best is None or v[0]>best[0]: best=v
+        return best
+    except Exception: return None
+def goose_models():
+    """Names of the models loaded on Goose's Ollama, from GET /api/ps (read only), cached for GOOSE_POLL seconds. [] when Ollama is not answering (fail open)."""
+    c=GOOSE_CACHE; now=time.time()
+    if now-c["t"]<GOOSE_POLL: return c["models"]
+    models=[]; err=None
+    try:
+        raw=urllib.request.urlopen(urllib.request.Request(GOOSE_PS,method="GET"),timeout=5).read()
+        ms=json.loads(raw).get("models") or []
+        models=[str(m.get("name") or m.get("model") or "?") for m in ms]
+        idles=[]
+        for m in ms:
+            try:
+                exp=datetime.datetime.fromisoformat(str(m.get("expires_at")).replace("Z","+00:00"))
+                if exp.tzinfo is None: exp=exp.astimezone()
+                last=exp-datetime.timedelta(minutes=GOOSE_KEEPALIVE_MIN); idles.append(max(0.0,(datetime.datetime.now(exp.tzinfo)-last).total_seconds()/60.0))
+            except Exception: idles.append(None)   # unreadable -> counts as active
+        idle=0.0 if any(v is None for v in idles) else (min(idles) if idles else None)
+    except Exception as e: err="%s: %s"%(type(e).__name__,str(e)[:120]); idle=None
+    c["t"]=now; c["models"]=models; c["err"]=err; c["idle"]=idle
+    if err and c["errlogged"]!=err: c["errlogged"]=err; rlog("goose check: %s did not answer (%s); holding nothing for Goose until it does"%(GOOSE_PS,err))
+    if not err and c["errlogged"]: c["errlogged"]=None; rlog("goose check: %s answers again"%GOOSE_PS)
+    return models
+def goose_hold_reason(name):
+    """Why a gpu or heavy resolve job must wait for Goose right now, or None."""
+    with STATE: owners=[k for k in GOOSE_OWN if k!=name]
+    if owners: return "a Goose run started by %s is in progress"%", ".join(owners)
+    ms=goose_models()
+    if ms:
+        idle=GOOSE_CACHE.get("idle")
+        if idle is None or idle<GOOSE_IDLE_MIN:
+            return "Goose's Ollama on 11435 has a model loaded (%s) and Goose was active %s (quiet window %g min)"%(", ".join(ms),("%.1f min ago"%idle) if idle is not None else "at an unknown time",GOOSE_IDLE_MIN)
+    return None
+def notify_pref(path):
+    """'always', 'never' or None from a "# runner-notify:" line in the job's first 30 lines."""
+    try:
+        with open(path,encoding="utf-8",errors="replace") as f:
+            for i,l in enumerate(f):
+                if i>=30: break
+                m=re.match(r"\s*#\s*runner-notify\s*:\s*([A-Za-z]+)",l)
+                if m: return m.group(1).lower()
+    except Exception: pass
+    return None
+def _notify_send(name,body):
+    if not NOTIFY_URL: return
+    try:
+        try:
+            with open(NOTIFY_SECRET,encoding="utf-8") as f: key=f.read().strip().encode("utf-8")
+        except Exception as e: rlog("notify %s: secret file unreadable (%s); not sent"%(name,type(e).__name__)); return
+        if not key: rlog("notify %s: secret file empty; not sent"%name); return
+        last=None
+        for attempt in range(3):
+            if attempt: time.sleep(3*attempt)
+            try:
+                t=str(int(time.time()))
+                sig=hmac.new(key,(t+".").encode("utf-8")+body,hashlib.sha256).hexdigest()
+                req=urllib.request.Request(NOTIFY_URL,data=body,method="POST",headers={"Content-Type":"application/json","X-Runner-Signature":"t=%s,v1=%s"%(t,sig),"User-Agent":"job-runner/"+VER})
+                with urllib.request.urlopen(req,timeout=10) as r: st=r.status
+                if 200<=st<300: rlog("notify %s: POST ok HTTP %s (attempt %d)"%(name,st,attempt+1)); return
+                last="HTTP %s"%st
+            except urllib.error.HTTPError as e: last="HTTP %s"%e.code
+            except Exception as e: last="%s: %s"%(type(e).__name__,str(e)[:120])
+        rlog("notify %s: POST failed after 3 attempts (%s)"%(name,last))
+    except Exception as e:
+        try: rlog("notify %s: error %s"%(name,type(e).__name__))
+        except Exception: pass
+def notify(name,lane,code,why,dur,lp,pref,errs=None,kind=None):
+    try:
+        errs=errs or {}
+        if not errs and pref=="never": return
+        if not errs and pref!="always" and dur<NOTIFY_MIN_S: return
+        if errs: status=[s for s in ("oom","spill","swap") if s in errs][0]
+        elif code==0: status="done"
+        elif why and why.startswith("timeout"): status="timeout"
+        elif why: status="cancelled"
+        else: status="failed"
+        ex=code if isinstance(code,int) else str(code)
+        payload={"job":name,"lane":lane,"exit":ex,"status":status,"duration_s":round(dur,1),"log":lp,"finished_at":datetime.datetime.now().astimezone().isoformat(timespec="seconds")}
+        if errs: payload["error"]=" | ".join("%s: %s"%(k,v) for k,v in sorted(errs.items()))
+        if kind: payload["kind"]=kind
+        body=json.dumps(payload,separators=(",",":")).encode("utf-8")
+        threading.Thread(target=_notify_send,args=(name,body),daemon=True).start()
+    except Exception as e:
+        try: rlog("notify %s: error %s"%(name,type(e).__name__))
+        except Exception: pass
+def goose_preempt(name,lp,need_mb,vm):
+    """Unload Goose's idle model(s) on 11435 so <name> fits. Returns the new (free_mb,total_mb) on success, else None."""
+    try:
+        now=time.time()
+        if WAITLOG.get(name+"|preempt",0)+60>now: return None
+        with STATE: owners=[k for k in GOOSE_OWN if k!=name]
+        if owners: return None
+        GOOSE_CACHE["t"]=0.0; ms=goose_models()
+        if not ms or GOOSE_CACHE.get("err"): return None
+        idle=GOOSE_CACHE.get("idle")
+        if idle is None or idle<max(GOOSE_IDLE_MIN,5.0): return None
+        WAITLOG[name+"|preempt"]=now
+        gen=GOOSE_PS.rsplit("/api/",1)[0]+"/api/generate"
+        for m in ms:
+            body=json.dumps({"model":m,"keep_alive":0}).encode("utf-8")
+            req=urllib.request.Request(gen,data=body,method="POST",headers={"Content-Type":"application/json"})
+            with urllib.request.urlopen(req,timeout=30) as r: r.read()
+        gone=False
+        for _ in range(15):
+            time.sleep(2); GOOSE_CACHE["t"]=0.0
+            left=[x for x in goose_models() if x in ms]
+            if not left and not GOOSE_CACHE.get("err"): gone=True; break
+        vm2=vram_mb()
+        before="%.1f"%(vm[0]/1024); after=("%.1f"%(vm2[0]/1024)) if vm2 else "?"
+        if not gone:
+            msg="GOOSE PREEMPT failed: %s still listed 30 s after keep_alive 0, idle %.0fm, free %s->%s GB; waiting as before"%(", ".join(ms),idle,before,after)
+            rlog(msg+" (job %s)"%name)
+            with open(lp,"a",encoding="utf-8") as lf: lf.write(time.strftime("%H:%M:%S ")+msg+"\n")
+            return None
+        msg="GOOSE PREEMPT: unloaded %s, idle %.0fm, free %s->%s GB"%(", ".join(ms),idle,before,after)
+        rlog(msg+" (job %s, needs %.1f GB)"%(name,need_mb/1024))
+        with open(lp,"a",encoding="utf-8") as lf: lf.write(time.strftime("%H:%M:%S ")+msg+"\n")
+        return vm2
+    except Exception as e:
+        msg="GOOSE PREEMPT failed: %s: %s; waiting as before"%(type(e).__name__,str(e)[:160])
+        try:
+            rlog(msg+" (job %s)"%name)
+            with open(lp,"a",encoding="utf-8") as lf: lf.write(time.strftime("%H:%M:%S ")+msg+"\n")
+        except Exception: pass
+        return None
+# ---------------- v5.4.0 GPU admission control (VRAM reservation) ----------------
+GPU_MAX=int(os.environ.get("RUNNER_GPU_MAX") or 3)
+GPU_MARGIN_MB=float(os.environ.get("RUNNER_GPU_MARGIN_GB") or 1.5)*1024.0
+RAM_MARGIN_MB=float(os.environ.get("RUNNER_RAM_MARGIN_GB") or 2.0)*1024.0
+GPU_STARVE_S=float(os.environ.get("RUNNER_GPU_STARVE_S") or 600)
+GPU_UTIL_MAX=float(os.environ.get("RUNNER_GPU_UTIL_MAX") or 90)
+CPU_BUSY_MAX=float(os.environ.get("RUNNER_CPU_MAX") or 90)
+SAMPLE_S=2.0
+STATS=os.path.join(RS,"gpu_kind_stats.json")
+OLLAMA_PS=("http://127.0.0.1:11434/api/ps","http://127.0.0.1:11435/api/ps")   # read only (GET)
+KIND_RE=re.compile(r"\s*#\s*runner-kind\s*:\s*([A-Za-z0-9:._-]+)")
+INFER=[("vision",re.compile(r"qwen[0-9.]*-?vl|llava|minicpm-v|moondream",re.I)),
+       ("whisper",re.compile(r"faster_whisper|WhisperModel\s*\(|whisperx",re.I)),
+       ("parakeet",re.compile(r"parakeet",re.I)),
+       ("demucs",re.compile(r"\bdemucs\b",re.I)),
+       ("diarization",re.compile(r"pyannote|diarization",re.I))]
+OOM_RE=re.compile(r"CUDA out of memory|OutOfMemoryError|\bout of memory\b|CUBLAS_STATUS_ALLOC_FAILED|cudaErrorMemoryAllocation|cudaMalloc failed|requires more system memory|\bMemoryError\b",re.I)
+OOM_CODES=(3221225495,-1073741801)   # 0xC0000017 STATUS_NO_MEMORY
+STATS_LOCK=threading.Lock()
+GJ={}        # running gpu job -> measurement record
+JERR={}      # running job -> {status: message} flagged while it runs
+LOGOFF={}    # running job -> byte offset in its log where this run's output starts
+GWAIT={}     # queued gpu job -> first time it could not be admitted
+GPU_SAMPLES=[]
+def load_stats():
+    try:
+        with open(STATS,encoding="utf-8") as f: s=json.load(f)
+        if not isinstance(s,dict): raise ValueError("not a dict")
+    except Exception: s={}
+    s.setdefault("kinds",{}); s.setdefault("requeued",{}); s.setdefault("solo",[])
+    return s
+STATS_MEM=load_stats()
+def save_stats():
+    try:
+        with STATS_LOCK:
+            tmp=STATS+".tmp"
+            with open(tmp,"w",encoding="utf-8") as f: json.dump(STATS_MEM,f,indent=1)
+            os.replace(tmp,STATS)
+    except Exception as e: rlog("gpu stats: could not save %s (%s)"%(STATS,type(e).__name__))
+def gpu_sample():
+    """{'used','free','total','util'} in MB/% for the largest GPU, or None."""
+    fake=os.environ.get("RUNNER_FAKE_VRAM_FREE_MB")
+    if fake:
+        tot=float(os.environ.get("RUNNER_FAKE_VRAM_TOTAL_MB","24000")); return {"used":tot-float(fake),"free":float(fake),"total":tot,"util":0.0}
+    p=smi_path()
+    if not p: return None
+    try:
+        r=subprocess.run([p,"--query-gpu=memory.used,memory.free,memory.total,utilization.gpu","--format=csv,noheader,nounits"],capture_output=True,text=True,timeout=20,creationflags=CNW,stdin=subprocess.DEVNULL)
+        best=None
+        for l in r.stdout.strip().splitlines():
+            a=[x.strip() for x in l.split(",")]
+            if len(a)>=3:
+                try: u=float(a[3]) if len(a)>=4 else 0.0
+                except Exception: u=0.0
+                v={"used":float(a[0]),"free":float(a[1]),"total":float(a[2]),"util":u}
+                if best is None or v["total"]>best["total"]: best=v
+        return best
+    except Exception: return None
+def mem_status():
+    """System RAM: {'load' %, 'avail' MB, 'total' MB}, or None."""
+    try:
+        if IS_NT:
+            class MS(ctypes.Structure):
+                _fields_=[("dwLength",ctypes.c_ulong),("dwMemoryLoad",ctypes.c_ulong),("ullTotalPhys",ctypes.c_ulonglong),("ullAvailPhys",ctypes.c_ulonglong),("ullTotalPageFile",ctypes.c_ulonglong),("ullAvailPageFile",ctypes.c_ulonglong),("ullTotalVirtual",ctypes.c_ulonglong),("ullAvailVirtual",ctypes.c_ulonglong),("ullAvailExtendedVirtual",ctypes.c_ulonglong)]
+            m=MS(); m.dwLength=ctypes.sizeof(MS)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)): return None
+            return {"load":float(m.dwMemoryLoad),"avail":m.ullAvailPhys/1048576.0,"total":m.ullTotalPhys/1048576.0}
+        d={}
+        for l in open("/proc/meminfo"):
+            k,v=l.split(":",1); d[k]=float(v.split()[0])/1024.0
+        return {"load":100.0*(1-d["MemAvailable"]/d["MemTotal"]),"avail":d["MemAvailable"],"total":d["MemTotal"]}
+    except Exception: return None
+_CPU_LAST=[None]
+def cpu_pct():
+    """Whole-machine CPU busy % since the previous call, or None."""
+    try:
+        if not IS_NT: return None
+        i=ctypes.c_ulonglong(); k=ctypes.c_ulonglong(); u=ctypes.c_ulonglong()
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(i),ctypes.byref(k),ctypes.byref(u)): return None
+        cur=(i.value,k.value,u.value); last=_CPU_LAST[0]; _CPU_LAST[0]=cur
+        if not last: return None
+        di=cur[0]-last[0]; dt=(cur[1]-last[1])+(cur[2]-last[2])
+        return max(0.0,min(100.0,100.0*(1-di/float(dt)))) if dt>0 else None
+    except Exception: return None
+def job_kind(path):
+    """(kind key, 'tag'|'inferred'|'none', uses_ollama). Tag '# runner-kind: vision:p4' wins; else inferred from the script when exactly one kind matches; else 'unknown'."""
+    kind=None
+    try:
+        with open(path,encoding="utf-8",errors="replace") as f: txt=f.read(400000)
+    except Exception: txt=""
+    for l in txt.splitlines()[:30]:
+        m=KIND_RE.match(l)
+        if m: kind=m.group(1).lower(); break
+    ol=bool(re.search(r"11434|ollama",txt,re.I))
+    if kind: return kind,"tag",(ol or kind.split(":")[0]=="vision")
+    hits=[k for k,rx in INFER if rx.search(txt)]
+    if len(hits)==1: return hits[0],"inferred",(ol or hits[0]=="vision")
+    return "unknown","none",ol
+def p95(xs):
+    xs=sorted(xs)
+    if not xs: return 0.0
+    return xs[max(0,int(-(-0.95*len(xs)//1))-1)]
+def kind_reserve(kind):
+    """(vram_mb, ram_mb) to reserve for a kind: p95 of its last 20 clean solo runs plus its error bump; None when unmeasured."""
+    with STATS_LOCK:
+        k=STATS_MEM["kinds"].get(kind)
+        if not k: return None
+        runs=[r for r in k.get("runs",[]) if r.get("use")][-20:]
+        bump=float(k.get("bump_mb",0)); rbump=float(k.get("ram_bump_mb",0))
+    if not runs: return None
+    return (max(p95([r["vram_mb"] for r in runs]),256.0)+bump, max(p95([r.get("ram_mb",0) for r in runs]),0.0)+rbump)
+def raise_reserve(kind,why):
+    if not kind or kind=="unknown": return
+    cur=kind_reserve(kind)
+    with STATS_LOCK:
+        k=STATS_MEM["kinds"].setdefault(kind,{"runs":[]})
+        add=max(2048.0,0.5*(cur[0] if cur else 0.0)); k["bump_mb"]=float(k.get("bump_mb",0))+add
+        k.setdefault("bumps",[]).append({"t":time.strftime("%Y-%m-%d %H:%M:%S"),"why":why,"add_mb":round(add)})
+    save_stats(); rlog("gpu reserve for kind %s raised by %.1f GB (%s)"%(kind,add/1024,why))
+def ollama_spills():
+    """Models on either Ollama whose size_vram < size (part of the model is on the CPU). Read only."""
+    out=set()
+    for u in OLLAMA_PS:
+        try:
+            ms=json.loads(urllib.request.urlopen(urllib.request.Request(u,method="GET"),timeout=3).read()).get("models") or []
+            for m in ms:
+                sz=float(m.get("size") or 0); sv=float(m.get("size_vram") or 0)
+                if sz>0 and sz-sv>max(256*1048576.0,0.02*sz): out.add("%s on :%s (%.1f of %.1f GB on GPU)"%(m.get("name") or m.get("model"),u.split(":")[2].split("/")[0],sv/1e9,sz/1e9))
+        except Exception: pass
+    return out
+def ollama_loaded_mb(u=OLLAMA_PS[0]):
+    try:
+        ms=json.loads(urllib.request.urlopen(urllib.request.Request(u,method="GET"),timeout=3).read()).get("models") or []
+        return sum(float(m.get("size_vram") or 0) for m in ms)/1048576.0
+    except Exception: return 0.0
+def notify_now(name,lane,status,msg):
+    """Immediate error ping while the job still runs (always sent)."""
+    try:
+        payload={"job":name,"lane":lane,"exit":None,"status":status,"running":True,"error":msg,"finished_at":None,"at":datetime.datetime.now().astimezone().isoformat(timespec="seconds")}
+        threading.Thread(target=_notify_send,args=(name,json.dumps(payload,separators=(",",":")).encode("utf-8")),daemon=True).start()
+    except Exception: pass
+def flag(name,lane,status,msg):
+    with STATE:
+        d=JERR.setdefault(name,{})
+        if status in d: return
+        d[status]=msg
+    rlog("ERROR %s %s: %s lane=%s"%(status.upper(),name,msg,lane))
+    if status!="oom": notify_now(name,lane,status,msg); return
+    with STATE: t0=(GJ.get(name) or {}).get("t0")
+    def later():
+        time.sleep(15)
+        with STATE: still=(name in RUN and (GJ.get(name) or {}).get("t0")==t0)
+        if still: notify_now(name,lane,status,msg+" (job still running 15 s later)")
+    threading.Thread(target=later,daemon=True).start()
+def outstanding(exclude=None):
+    """VRAM/RAM (MB) still promised to running measured gpu jobs beyond what they already use."""
+    cur=GPU_SAMPLES[-1] if GPU_SAMPLES else None; m=mem_status()
+    ov=0.0; orr=0.0
+    with STATE: items=[(k,dict(v)) for k,v in GJ.items() if k!=exclude]
+    for k,g in items:
+        if g.get("res") is None: continue
+        used=(cur["used"] if (cur and cur["t"]>=g["t0"]) else g["base_used"])
+        ov+=max(0.0,g["res"][0]-max(0.0,used-g["base_used"]))
+        if m and g.get("base_avail") is not None: orr+=max(0.0,g["res"][1]-max(0.0,g["base_avail"]-m["avail"]))
+        else: orr+=g["res"][1]
+    return ov,orr
+def gpu_admit(name,src,lp,vram,goose,running):
+    """(ok, category, message, kindinfo) for a queued gpu-lane job."""
+    kind,ksrc,ol=job_kind(src)
+    grun=[k for k,v in running.items() if v=="gpu"]
+    solo=name in STATS_MEM.get("solo",[])
+    res=None if kind=="unknown" else kind_reserve(kind)
+    info=(kind,ksrc,ol,res)
+    tag="kind=%s(%s)"%(kind,ksrc)
+    with STATE: alone=[k for k in grun if GJ.get(k,{}).get("alone")]
+    if alone: return False,"alone","%s: waiting for %s, which runs alone (unmeasured kind or OOM requeue)"%(tag,", ".join(alone)),info
+    s=gpu_sample()
+    if s is None:
+        if grun: return False,"unreadable","%s: free VRAM unreadable; waiting for running gpu jobs (%s)"%(tag,", ".join(grun)),info
+        return True,"unreadable","%s: free VRAM unreadable; starting alone without the check"%tag,info
+    free=s["free"]; total=s["total"]
+    if res is None or solo:
+        why="requeued after an OOM, runs alone" if solo else "no measured peak yet, runs alone"
+        if grun: return False,"solo","%s: %s; waiting for %s"%(tag,why,", ".join(grun)),info
+        need=vram*1024.0
+        if res is not None: need=max(need,res[0]+GPU_MARGIN_MB)
+        if free<need<=total and goose!="owner":
+            vm2=goose_preempt(name,lp,need,(free,total))
+            if vm2: free=vm2[0]
+        if free<need<=total: return False,"vram","%s: %s; needs %.1f GB, %.1f GB free of %.1f GB"%(tag,why,need/1024,free/1024,total/1024),info
+        return True,"solo","%s: %s; needs %.1f GB, %.1f GB free of %.1f GB%s"%(tag,why,need/1024,free/1024,total/1024," (more than the GPU has; starting anyway)" if need>total else ""),info
+    ov,orr=outstanding()
+    need=res[0]+GPU_MARGIN_MB; eff=free-ov
+    if grun:
+        recent=[x for x in GPU_SAMPLES[-3:] if time.time()-x["t"]<15]
+        util=(sum(x["util"] for x in recent)/len(recent)) if recent else s["util"]
+        cpus=[x["cpu"] for x in recent if x.get("cpu") is not None]
+        cpu=(sum(cpus)/len(cpus)) if cpus else None
+        if util>=GPU_UTIL_MAX: return False,"busy","%s: GPU busy %.0f%% with %s"%(tag,util,", ".join(grun)),info
+        if cpu is not None and cpu>=CPU_BUSY_MAX: return False,"busy","%s: CPU busy %.0f%% with %s"%(tag,cpu,", ".join(grun)),info
+    if eff<need<=total-ov and goose!="owner":
+        vm2=goose_preempt(name,lp,need+ov,(free,total))
+        if vm2: free=vm2[0]; eff=free-ov
+    if eff<need:
+        if grun or need<=total: return False,"vram","%s: reserve %.1f+%.1f GB margin, %.1f GB free minus %.1f GB promised to %s = %.1f GB"%(tag,res[0]/1024,GPU_MARGIN_MB/1024,free/1024,ov/1024,(", ".join(grun) or "nothing"),eff/1024),info
+    m=mem_status(); rtxt=""
+    if m:
+        rneed=res[1]+RAM_MARGIN_MB; reff=m["avail"]-orr
+        rtxt=", RAM need %.1f GB of %.1f GB free"%(rneed/1024,reff/1024)
+        if reff<rneed and grun: return False,"ram","%s: RAM short: needs %.1f GB, %.1f GB free minus %.1f GB promised"%(tag,rneed/1024,m["avail"]/1024,orr/1024),info
+    return True,"fit","%s: reserve %.1f+%.1f GB margin fits %.1f GB effective free (%.1f free, %.1f promised to %s)%s"%(tag,res[0]/1024,GPU_MARGIN_MB/1024,eff/1024,free/1024,ov/1024,(", ".join(grun) or "nothing"),rtxt),info
+def gj_start(name,info,running):
+    kind,ksrc,ol,res=info
+    s=gpu_sample(); m=mem_status(); now=time.time()
+    others=[k for k,v in running.items() if v in ("gpu","resolve")]
+    g={"kind":kind,"src":ksrc,"ollama":ol,"res":res,"t0":now,"base_used":(s["used"] if s else None),"peak_used":(s["used"] if s else None),
+       "base_avail":(m["avail"] if m else None),"min_avail":(m["avail"] if m else None),"solo":not others,
+       "ol_loaded":(ollama_loaded_mb() if ol else 0.0),"prespill":ollama_spills(),"hiload":0,"requeue_run":name in STATS_MEM.get("requeued",{}),
+       "alone":(res is None or name in STATS_MEM.get("solo",[]))}
+    with STATE:
+        for k in GJ: GJ[k]["solo"]=False
+        GJ[name]=g
+    return g
+def gj_end(name,lane,code,why,errs):
+    with STATE: g=GJ.pop(name,None)
+    if not g or g["base_used"] is None or g["kind"]=="unknown": return None
+    d=max(0.0,(g["peak_used"] or 0)-g["base_used"]); r=max(0.0,(g["base_avail"] or 0)-(g["min_avail"] or 0)) if g["base_avail"] is not None else 0.0
+    est=d+(g["ol_loaded"] if g["ollama"] else 0.0)
+    use=bool(g["solo"] and code==0 and not why and not errs)
+    rec={"t":time.strftime("%Y-%m-%d %H:%M:%S"),"job":name,"vram_mb":round(est),"vram_delta_mb":round(d),"ollama_loaded_at_start_mb":round(g["ol_loaded"]),"ram_mb":round(r),"base_used_mb":round(g["base_used"]),"peak_used_mb":round(g["peak_used"] or 0),"solo":g["solo"],"exit":str(code),"dur_s":round(time.time()-g["t0"],1),"use":use,"errors":sorted(errs)}
+    with STATS_LOCK:
+        k=STATS_MEM["kinds"].setdefault(g["kind"],{"runs":[]}); k.setdefault("runs",[]).append(rec); k["runs"]=k["runs"][-200:]
+    save_stats()
+    res=kind_reserve(g["kind"])
+    rlog("gpu measure %s kind=%s peak +%.2f GB VRAM (est %.2f GB incl. loaded Ollama model), +%.2f GB RAM, solo=%s used=%s -> reserve now %s lane=%s"%(name,g["kind"],d/1024,est/1024,r/1024,g["solo"],use,("%.2f GB VRAM / %.2f GB RAM"%(res[0]/1024,res[1]/1024)) if res else "unmeasured",lane))
+    return g
+def gpu_monitor():
+    last_spill=0.0
+    while True:
+        try:
+            time.sleep(SAMPLE_S)
+            with STATE: names=list(GJ.keys()); lanes=dict(RUN)
+            if not names: continue
+            s=gpu_sample(); m=mem_status(); c=cpu_pct(); now=time.time()
+            if s:
+                s=dict(s); s["t"]=now; s["cpu"]=c; GPU_SAMPLES.append(s); del GPU_SAMPLES[:-10]
+            with STATE:
+                for k in names:
+                    g=GJ.get(k)
+                    if not g: continue
+                    if s and g["peak_used"] is not None: g["peak_used"]=max(g["peak_used"],s["used"])
+                    if m and g["min_avail"] is not None: g["min_avail"]=min(g["min_avail"],m["avail"])
+                    if m: g["hiload"]=(g["hiload"]+1) if m["load"]>=96 else 0
+            for k in names:
+                g=GJ.get(k)
+                if g and g["hiload"]>=8: flag(k,lanes.get(k,"gpu"),"swap","system RAM at %.0f%% for 16 s+ while it runs (runaway paging); Windows is swapping"%(m["load"] if m else -1))
+                off=LOGOFF.get(k)
+                if off is not None:
+                    try:
+                        lp=os.path.join(LOGS,os.path.splitext(k)[0]+".log"); sz=os.path.getsize(lp)
+                        if sz>off:
+                            with open(lp,"rb") as f: f.seek(max(off,sz-2000000)); t=f.read().decode("utf-8","replace")
+                            LOGOFF[k]=sz
+                            mm=OOM_RE.search(t)
+                            if mm: flag(k,lanes.get(k,"gpu"),"oom","out-of-memory text in its output: '%s'"%t[max(0,mm.start()-80):mm.end()+80].replace("\r"," ").replace("\n"," | ").strip()[:240])
+                    except Exception: pass
+            if now-last_spill>=10:
+                last_spill=now; sp=ollama_spills()
+                for k in names:
+                    g=GJ.get(k)
+                    if not g: continue
+                    new=sorted(x for x in sp if x not in g["prespill"])
+                    if new: flag(k,lanes.get(k,"gpu"),"spill","Ollama spilled to CPU while it ran: %s"%"; ".join(new))
+        except Exception:
+            try: rlog("gpu monitor error "+traceback.format_exc().replace("\n"," | ")[-600:])
+            except Exception: pass
+def end_checks(name,lp,off0,code):
+    """Merge errors flagged during the run with an OOM scan of this run's output and exit code."""
+    with STATE: errs=dict(JERR.pop(name,{}))
+    if "oom" not in errs:
+        try:
+            sz=os.path.getsize(lp)
+            with open(lp,"rb") as f: f.seek(max(off0,sz-4000000)); t=f.read().decode("utf-8","replace")
+            mm=OOM_RE.search(t)
+            if mm: errs["oom"]="out-of-memory text in its output: '%s'"%t[max(0,mm.start()-80):mm.end()+80].replace("\r"," ").replace("\n"," | ").strip()[:240]
+        except Exception: pass
+        if "oom" not in errs and isinstance(code,int) and code in OOM_CODES: errs["oom"]="exit code %s is STATUS_NO_MEMORY"%code
+    return errs
+def try_reload():
+    if not os.path.exists(NEXT): return
+    try: py_compile.compile(NEXT,doraise=True)
+    except Exception as e:
+        rlog("reload: job_runner_next.py does not compile, ignored and renamed: %s"%e); os.replace(NEXT,NEXT+".bad"); return
+    shutil.copyfile(SELF,PREV); os.replace(NEXT,SELF); rlog("reload: installed new job_runner.py; starting it with --handoff")
+    exe=sys.executable
+    if IS_NT and exe.lower().endswith("python.exe") and os.path.exists(exe[:-10]+"pythonw.exe"): exe=exe[:-10]+"pythonw.exe"
+    subprocess.Popen([exe,SELF,"--handoff"],creationflags=CNW|NPG,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,cwd=RS,close_fds=True)
+    for _ in range(40):
+        time.sleep(1)
+        if lockpid()!=str(os.getpid()): rlog("reload: new runner pid %s holds the lock; old %s exiting"%(lockpid(),os.getpid())); os._exit(0)
+    rlog("reload: new runner did not take the lock in 40 s; restoring previous version and continuing")
+    shutil.copyfile(PREV,SELF)
+def run_job(name,run,lane,to):
+    base=os.path.splitext(name)[0]; lp=os.path.join(LOGS,base+".log"); code=-1
+    t0=time.time(); why=None; pref=notify_pref(run); errs={}; kind=None; requeue=False; off0=0
+    try:
+        with open(lp,"a",encoding="utf-8",errors="replace") as lf:
+            lf.write(time.strftime("%H:%M:%S ")+"=== runner %s start %s (timeout %s s) ===\n"%(VER,name,to or "none"))
+            lf.write(time.strftime("%H:%M:%S ")+"runner lane: %s\n"%lane)
+            with STATE: g0=GJ.get(name); JERR.pop(name,None)
+            if g0: lf.write(time.strftime("%H:%M:%S ")+"runner gpu kind: %s (%s); %s\n"%(g0["kind"],g0["src"],ADMITMSG.pop(name,"")))
+            lf.flush(); off0=os.path.getsize(lp); LOGOFF[name]=off0
+            if name.lower().endswith(".py"): cmd=[PY,run]
+            else: cmd=[PSH,"-NoProfile","-NonInteractive","-WindowStyle","Hidden","-ExecutionPolicy","Bypass","-File",run]
+            try:
+                kw={"creationflags":CNW} if IS_NT else {"start_new_session":True}
+                p=subprocess.Popen(cmd,stdout=lf,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,cwd=JOBCWD,env=env,**kw)
+                with STATE: RPID[name]=p.pid
+                why=None
+                while p.poll() is None:
+                    time.sleep(3)
+                    if cancel_hit(name): why="cancel file"
+                    elif to and time.time()-t0>to: why="timeout %d s"%to
+                    if why:
+                        rc,out=kill_tree(p.pid); lf.write(time.strftime("%H:%M:%S ")+"RUNNER KILLED job tree (%s): taskkill rc %s %s\n"%(why,rc,out)); lf.flush()
+                        rlog("killed %s (%s) taskkill rc %s lane=%s"%(name,why,rc,lane))
+                        try: p.wait(30)
+                        except Exception: pass
+                        break
+                code=p.poll()
+                if why: code="KILLED (%s) %s"%(why,code)
+            except Exception: code=-1; lf.write("RUNNER ERROR %s\n"%traceback.format_exc())
+            lf.flush(); LOGOFF.pop(name,None)
+            errs=end_checks(name,lp,off0,code)
+            g=gj_end(name,lane,code,why,errs) if lane=="gpu" else None
+            with STATE: GJ.pop(name,None)
+            kind=g["kind"] if g else None
+            if errs and lane=="gpu":
+                if g is None: kind=job_kind(run)[0]
+                raise_reserve(kind,"%s in %s"%("/".join(sorted(errs)),name))
+                if g and g.get("requeue_run"):
+                    with STATS_LOCK: STATS_MEM["requeued"].pop(name,None); STATS_MEM["solo"]=[x for x in STATS_MEM["solo"] if x!=name]
+                    save_stats()
+                elif "oom" in errs and code!=0 and not why: requeue=True
+            elif lane=="gpu" and g and g.get("requeue_run"):
+                with STATS_LOCK: STATS_MEM["requeued"].pop(name,None); STATS_MEM["solo"]=[x for x in STATS_MEM["solo"] if x!=name]
+                save_stats()
+            for k in sorted(errs):
+                lf.write(time.strftime("%H:%M:%S ")+"ERROR (runner): %s: %s\n"%(k.upper(),errs[k]))
+            if requeue: lf.write(time.strftime("%H:%M:%S ")+"ERROR (runner): requeued once to run alone with no other gpu job\n")
+            lf.write(time.strftime("%H:%M:%S ")+"EXIT CODE %s\n"%code)
+        dst=os.path.join(DONE,name)
+        if os.path.exists(dst): os.remove(dst)
+        shutil.move(run,dst)
+        if requeue:
+            iq=os.path.join(INBOX,name)
+            if not os.path.exists(iq):
+                shutil.copyfile(dst,iq); os.utime(iq,(t0-3600,t0-3600))
+                with STATS_LOCK:
+                    STATS_MEM["requeued"][name]=time.strftime("%Y-%m-%d %H:%M:%S")
+                    if name not in STATS_MEM["solo"]: STATS_MEM["solo"].append(name)
+                save_stats(); rlog("requeued %s once after OOM; it runs alone lane=%s"%(name,lane))
+    except Exception: rlog("run_job error %s: %s"%(name,traceback.format_exc().replace("\n"," | ")))
+    finally:
+        rlog("done %s exit %s lane=%s"%(name,code,lane))
+        if errs: rlog("job %s ended with runner errors: %s lane=%s"%(name,", ".join(sorted(errs)),lane))
+        notify(name,lane,code,why,time.time()-t0,lp,pref,errs,kind)
+        free_lock(name)
+        with STATE: RUN.pop(name,None); RPID.pop(name,None); GOOSE_OWN.discard(name)
+WAITLOG={}
+ADMITMSG={}
+def schedule():
+    now=time.time()
+    jobs=sorted([f for f in os.listdir(INBOX) if f.lower().endswith((".py",".ps1")) and now-os.path.getmtime(os.path.join(INBOX,f))>2],key=lambda f:os.path.getmtime(os.path.join(INBOX,f)))
+    ahead=0; gpu_blocked=False
+    for name in jobs:
+        src=os.path.join(INBOX,name); run=os.path.join(RUNNING,name); base=os.path.splitext(name)[0]; lp=os.path.join(LOGS,base+".log")
+        if not os.path.exists(src): continue
+        if cancel_hit(name):
+            dst=os.path.join(DONE,name)
+            if os.path.exists(dst): os.remove(dst)
+            shutil.move(src,dst)
+            with open(lp,"a",encoding="utf-8") as lf: lf.write(time.strftime("%H:%M:%S ")+"CANCELLED before start (jobs\\cancel)\n")
+            rlog("cancelled %s before start"%name); continue
+        to,lane,vram,bad,after,lock,goose,heavy=header(src)
+        if after:
+            pb=jbase(after)
+            with STATE: running_names=set(jbase(k) for k in RUN)
+            queued=set(jbase(f) for f in os.listdir(INBOX) if f!=name and f.lower().endswith((".py",".ps1")))
+            if pb==jbase(name): hold(name,src,lp,"it names itself in runner-after"); continue
+            if pb in running_names or pb in queued:
+                if WAITLOG.get(name+"|after",0)+300<now: WAITLOG[name+"|after"]=now; rlog("%s waiting for %s (runner-after) lane=%s"%(name,pb,lane))
+                continue
+            ex=last_exit(pb)
+            if ex!="0":
+                hold(name,src,lp,"%s %s"%(pb,("never ran" if ex is None else ("was cancelled" if ex=="cancelled" else "ended with exit %s"%ex)))); continue
+            WAITLOG.pop(name+"|after",None)
+        if bad and WAITLOG.get(name+"|bad") is None: WAITLOG[name+"|bad"]=1; rlog("%s: unknown runner-lane '%s', treating as exclusive"%(name,bad))
+        with STATE: running=dict(RUN)
+        if lock:
+            ok,who=lock_free(lock)
+            if not ok:
+                ahead+=1
+                if WAITLOG.get(name+"|lock",0)+60<now: WAITLOG[name+"|lock"]=now; rlog("%s waiting for lock %s held by %s lane=%s"%(name,lock,who,lane))
+                continue
+            WAITLOG.pop(name+"|lock",None)
+        if lane=="exclusive":
+            if running or ahead>0:
+                if WAITLOG.get(name,0)+60<now: WAITLOG[name]=now; rlog("exclusive job %s waiting for %s"%(name,("running "+", ".join("%s[%s]"%(k,v) for k,v in running.items())) if running else "earlier queued jobs"))
+                return
+        else:
+            if "exclusive" in running.values(): return
+            if sum(1 for v in running.values() if v==lane)>=LANE_LIMITS[lane]: ahead+=1; continue
+            if goose!="owner" and (lane=="gpu" or (lane=="resolve" and heavy!="no")):
+                why=goose_hold_reason(name)
+                if why:
+                    ahead+=1; t0=HOLD0.setdefault(name,now)
+                    if now-t0>=GOOSE_MAX_HOLD:
+                        msg="FAILED before start: held %.1f min for Goose (%s); the %g h cap is reached, so the job did not run. Run it again when Goose is done, or tag it '# runner-heavy: no' if it is light."%((now-t0)/60,why,GOOSE_MAX_HOLD/3600)
+                        with open(lp,"a",encoding="utf-8") as lf: lf.write(time.strftime("%H:%M:%S ")+msg+"\n"+time.strftime("%H:%M:%S ")+"EXIT CODE 75\n")
+                        dst=os.path.join(DONE,name)
+                        if os.path.exists(dst): os.remove(dst)
+                        shutil.move(src,dst); HOLD0.pop(name,None); WAITLOG.pop(name+"|goose",None)
+                        rlog("failed %s: %s lane=%s"%(name,msg,lane)); continue
+                    if name+"|goose" not in WAITLOG:
+                        with open(lp,"a",encoding="utf-8") as lf: lf.write(time.strftime("%H:%M:%S ")+"HOLD (defer to Goose): %s; starts by itself when that ends (cap %g h)\n"%(why,GOOSE_MAX_HOLD/3600))
+                    if WAITLOG.get(name+"|goose",0)+60<now: WAITLOG[name+"|goose"]=now; rlog("%s held for Goose: %s, held %.1f min (nothing unloaded) lane=%s"%(name,why,(now-t0)/60,lane))
+                    continue
+            if name in HOLD0:
+                t0=HOLD0.pop(name); WAITLOG.pop(name+"|goose",None)
+                with open(lp,"a",encoding="utf-8") as lf: lf.write(time.strftime("%H:%M:%S ")+"HOLD released: Goose is done; held %.1f min\n"%((now-t0)/60))
+                rlog("%s released after %.1f min held for Goose lane=%s"%(name,(now-t0)/60,lane))
+            if lane=="resolve" and heavy!="no" and goose!="owner":
+                vm=vram_mb()
+                if vm is not None and vm[0]<vram*1024.0<=vm[1]: goose_preempt(name,lp,vram*1024.0,vm)
+            if lane=="gpu":
+                if gpu_blocked: ahead+=1; continue
+                ok,cat,msg,ginfo=gpu_admit(name,src,lp,vram,goose,running)
+                if not ok:
+                    ahead+=1; w0=GWAIT.setdefault(name,now)
+                    if name in STATS_MEM.get("solo",[]) or now-w0>=GPU_STARVE_S:
+                        gpu_blocked=True
+                        if now-w0>=GPU_STARVE_S: msg+="; waited %.0f min, so no later gpu job starts until this one does"%((now-w0)/60)
+                    lw=WAITLOG.get(name+"|gw",(0,""))
+                    if lw[1]!=cat or lw[0]+60<now: WAITLOG[name+"|gw"]=(now,cat); rlog("GPU WAIT %s %s lane=gpu"%(name,msg))
+                    continue
+                GWAIT.pop(name,None); WAITLOG.pop(name+"|gw",None)
+                ADMITMSG[name]="GPU ADMIT "+msg
+        if os.path.exists(run): os.remove(run)
+        shutil.move(src,run)
+        if lock: take_lock(lock,name)
+        if lane=="gpu":
+            g=gj_start(name,ginfo,running)
+            rlog("GPU ADMIT %s %s solo=%s lane=gpu"%(name,msg,g["solo"]))
+        elif lane=="resolve":
+            with STATE:
+                for k in GJ: GJ[k]["solo"]=False
+        with STATE:
+            RUN[name]=lane
+            if goose=="owner": GOOSE_OWN.add(name)
+        extra=(" kind=%s"%ginfo[0] if lane=="gpu" else "")+((" lock=%s"%lock) if lock else "")+(" goose=owner" if goose=="owner" else "")
+        rlog("start %s (timeout %s) lane=%s%s%s"%(name,to or "none",lane,extra,(" after=%s"%jbase(after)) if after else ""))
+        log_handfix(name,run,lane)
+        check_rule_script(name,run,lane)
+        threading.Thread(target=run_job,args=(name,run,lane,to),daemon=False).start()
+        WAITLOG.pop(name,None)
+threading.Thread(target=gpu_monitor,daemon=True).start()
+rlog("gpu admission on: up to %d gpu jobs, margin %.1f GB VRAM / %.1f GB RAM, starve bound %g s, stats %s (%d kinds measured)"%(LANE_LIMITS["gpu"],GPU_MARGIN_MB/1024,RAM_MARGIN_MB/1024,GPU_STARVE_S,STATS,len(STATS_MEM["kinds"])))
+last_hb=0
+while True:
+    try:
+        if lockpid()!=str(os.getpid()): rlog("lock taken by another runner; exiting"); os._exit(0)
+        now=time.time()
+        if now-last_hb>=30:
+            with STATE: r=dict(RUN)
+            rlog("heartbeat"+((" (running %s)"%", ".join("%s [%s]"%(k,v) for k,v in r.items())) if r else "")); last_hb=now
+        if os.path.exists(NEXT):
+            with STATE: busy=bool(RUN)
+            if not busy: try_reload()
+        else: schedule()
+    except SystemExit: raise
+    except Exception: rlog("loop error "+traceback.format_exc().replace("\n"," | "))
+    time.sleep(3)

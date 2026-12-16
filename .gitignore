@@ -1,0 +1,30 @@
+# Secrets: never commit these
+runner_webhook_secret
+api_key
+*.key
+*.pem
+.env
+.env.*
+*secret*
+*token*
+credentials*
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Logs and run records
+*.log
+logs/
+runner.log
+handfixes.jsonl
+gpu_kind_stats.json
+
+# Runner state
+*.lock
+job_runner_next.py
+job_runner_prev.py
+job_runner.py.bak*
+
+# Local runner config (machine-specific, never committed)
+runner_local.json
