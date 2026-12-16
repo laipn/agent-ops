@@ -1,4 +1,24 @@
-# Hidden lane-based job runner v5.6.2.
+# Hidden lane-based job runner v5.6.3.
+# Design: expands the simple manual check of graphics memory before and after starting an application, where the difference is what it needs.
+#    The runner automates that check. It records each job's peak rise over the card's level at the job's start, counts only clean runs
+#    in which nothing else started or stopped, and resets estimates that drift too high.
+# v5.6.3: ONE UNMEASURED JOB AT A TIME, BESIDE RUNNING JOBS.
+#    ADMISSION: no new gpu-lane or resolve-lane job starts while an unmeasured gpu job runs, so at most one unmeasured job runs at a
+#    time. An unmeasured job may itself start beside already-running measured jobs when the usual checks pass (busy gate, free memory
+#    for its requested VRAM plus the margin, promised memory). A job requeued to run alone after an OOM still runs alone, as before.
+#    MEASURE: whole-card sampling, unchanged. An unmeasured job's measurement is the card's peak rise over the card level at its
+#    start. It counts as clean only if exit 0, no error, and no other gpu-lane or resolve-lane job started or finished during its run.
+#    Measured jobs keep the earlier rule: a clean run is solo (no other gpu-lane or resolve-lane job at any time during the run).
+#    OUTSIDE GPU PROCESSES: during an unmeasured run the monitor also watches for GPU work outside the runner. It snapshots the pids
+#    using the GPU (nvidia-smi --query-compute-apps, plus the C and G processes nvidia-smi lists) at the start and re-checks every
+#    sample. A new pid that is not in any runner job's process tree marks the run unclean ("outside GPU process <name/pid>"). Without
+#    nvidia-smi the pid check is skipped and logged.
+#    OVERESTIMATE RESET: while 2 or more gpu jobs run, the monitor compares the sum of their raw estimates (p95 of clean samples,
+#    without margin, bumps or the 256 MB floor) with the card's used memory. If the sum stays above RUNNER_OVERESTIMATE_RATIO (2)
+#    times the used memory for RUNNER_OVERESTIMATE_S (60) seconds, every running job's kind gets a reset marker ("reset_after", the
+#    number of records at that moment). Records stay, but only records after the marker count, so those kinds are unmeasured again
+#    and get re-measured under the unmeasured rule. Logged as "OVERESTIMATE RESET: sum <x> MB vs used <y> MB, kinds reset: ...".
+# --- v5.6.2 notes below ---
 # v5.6.2: LOAD JOBS AND WORKER JOBS.
 #    ROLE TAG: "# runner-role: load" or "# runner-role: worker" in a gpu-lane job's first 30 lines. The runner keys that job's stats and
 #    reservation by "<kind>:<role>", so a load job and a worker job that share a # runner-kind tag never mix their measurements.
@@ -177,7 +197,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v5.6.2"
+VER="v5.6.3"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -769,12 +789,15 @@ def p95(xs):
     xs=sorted(xs)
     if not xs: return 0.0
     return xs[max(0,int(-(-0.95*len(xs)//1))-1)]
+def counted_runs(k):
+    """Records of a kind's stats entry that still count: those after its reset marker (v5.6.3)."""
+    return k.get("runs",[])[int(k.get("reset_after",0)):]
 def kind_reserve(kind):
     """(vram_mb, ram_mb) to reserve for a kind: p95 of its last 20 clean solo runs plus its error bump; None when unmeasured."""
     with STATS_LOCK:
         k=STATS_MEM["kinds"].get(kind)
         if not k: return None
-        runs=[r for r in k.get("runs",[]) if r.get("use")][-20:]
+        runs=[r for r in counted_runs(k) if r.get("use")][-20:]
         bump=float(k.get("bump_mb",0)); rbump=float(k.get("ram_bump_mb",0))
     if not runs: return None
     return (max(p95([rec_vram(r) for r in runs]),256.0)+bump, max(p95([r.get("ram_mb",0) for r in runs]),0.0)+rbump)
@@ -828,7 +851,7 @@ def check_suspect(kind,name,lp):
                 reasons.append("%d blame bumps within its last %d runs"%(len(bumps),len(last10)))
                 for b in bumps: jobs.append("bump %s"%b.get("t"))
                 jobs+= [r.get("job") for r in last10]
-            clean=[r for r in runs if r.get("use")][-20:]
+            clean=[r for r in counted_runs(STATS_MEM["kinds"].get(kind) or {}) if r.get("use")][-20:]
             if len(clean)>=5:
                 peaks=[rec_vram(r) for r in clean]; med=_median(peaks); mx=max(peaks)
                 if med>0 and mx>1.5*med:
@@ -954,7 +977,23 @@ def gpu_admit(name,src,lp,vram,goose,running):
     free=s["free"]; total=s["total"]
     if res is None or solo:
         why="requeued after an OOM, runs alone" if solo else "no measured peak yet, runs alone"
-        if grun: return False,"solo","%s: %s; waiting for %s"%(tag,why,", ".join(grun)),info
+        if solo and grun: return False,"solo","%s: %s; waiting for %s"%(tag,why,", ".join(grun)),info
+        if not solo and grun:
+            # v5.6.3: an unmeasured job may start beside already-running measured jobs when the usual checks pass
+            why="no measured peak yet, may start beside running measured jobs"
+            recent=[x for x in GPU_SAMPLES[-3:] if time.time()-x["t"]<15]
+            util=(sum(x["util"] for x in recent)/len(recent)) if recent else s["util"]
+            cpus=[x["cpu"] for x in recent if x.get("cpu") is not None]
+            cpu=(sum(cpus)/len(cpus)) if cpus else None
+            if util>=GPU_UTIL_MAX: return False,"busy","%s: %s; GPU busy %.0f%% with %s"%(tag,why,util,", ".join(grun)),info
+            if cpu is not None and cpu>=CPU_BUSY_MAX: return False,"busy","%s: %s; CPU busy %.0f%% with %s"%(tag,why,cpu,", ".join(grun)),info
+            ov,orr=outstanding()
+            need=vram*1024.0+GPU_MARGIN_MB; eff=free-ov
+            if eff<need<=total-ov and goose!="owner":
+                vm2=goose_preempt(name,lp,need+ov,(free,total))
+                if vm2: free=vm2[0]; eff=free-ov
+            if eff<need and need<=total: return False,"vram","%s: %s; needs %.1f+%.1f GB margin, %.1f GB free minus %.1f GB promised to %s = %.1f GB"%(tag,why,vram,GPU_MARGIN_MB/1024,free/1024,ov/1024,", ".join(grun),eff/1024),info
+            return True,"beside","%s: %s; needs %.1f+%.1f GB margin, %.1f GB effective free (%.1f free, %.1f promised to %s)"%(tag,why,vram,GPU_MARGIN_MB/1024,eff/1024,free/1024,ov/1024,", ".join(grun)),info
         need=vram*1024.0
         if res is not None: need=max(need,res[0]+GPU_MARGIN_MB)
         if free<need<=total and goose!="owner":
@@ -990,17 +1029,32 @@ def gj_start(name,info,running):
        "base_avail":(m["avail"] if m else None),"min_avail":(m["avail"] if m else None),"solo":not others,
        "ol_loaded":(ollama_loaded_mb() if ol else 0.0),"prespill":ollama_spills(),"hiload":0,"requeue_run":name in STATS_MEM.get("requeued",{}),
        "alone":(res is None or name in STATS_MEM.get("solo",[]))}
+    g["measuring"]=res is None   # v5.6.3: an unmeasured job
+    g["disturbed"]=False         # v5.6.3: another gpu/resolve job started or finished during its run
+    g["outside"]=None            # v5.6.3: reason when an outside GPU process appeared
     with STATE:
-        for k in GJ: GJ[k]["solo"]=False
+        for k in GJ:
+            GJ[k]["solo"]=False
+            if GJ[k].get("measuring"): GJ[k]["disturbed"]=True
         GJ[name]=g
+    if g["measuring"]: outside_check([],start=name)
     return g
+def gpu_job_ended(name,lane):
+    """v5.6.3: a gpu-lane or resolve-lane job ended; running unmeasured jobs no longer count as clean."""
+    if lane not in ("gpu","resolve"): return
+    with STATE:
+        for k,g in GJ.items():
+            if k!=name and g and g.get("measuring"): g["disturbed"]=True
 def gj_end(name,lane,code,why,errs):
     with STATE: g=GJ.pop(name,None)
     if not g or g["base_used"] is None or g["kind"]=="unknown": return None
     d=max(0.0,(g["peak_used"] or 0)-g["base_used"]); r=max(0.0,(g["base_avail"] or 0)-(g["min_avail"] or 0)) if g["base_avail"] is not None else 0.0
     est=d   # v5.6.1: the job's own increase only; the loaded Ollama model is already counted as used
     use=bool(g["solo"] and code==0 and not why and not errs)
+    if g.get("measuring"): use=bool(code==0 and not why and not errs and not g.get("disturbed") and not g.get("outside"))   # v5.6.3
     rec={"t":time.strftime("%Y-%m-%d %H:%M:%S"),"job":name,"vram_mb":round(est),"vram_delta_mb":round(d),"ollama_loaded_at_start_mb":round(g["ol_loaded"]),"ram_mb":round(r),"base_used_mb":round(g["base_used"]),"peak_used_mb":round(g["peak_used"] or 0),"solo":g["solo"],"exit":str(code),"dur_s":round(time.time()-g["t0"],1),"use":use,"errors":sorted(errs)}
+    if g.get("measuring"): rec["unmeasured_run"]=True; rec["disturbed"]=bool(g.get("disturbed"))
+    if g.get("outside"): rec["unclean_reason"]=g["outside"]
     with STATS_LOCK:
         k=STATS_MEM["kinds"].setdefault(g["kind"],{"runs":[]}); k.setdefault("runs",[]).append(rec); k["runs"]=k["runs"][-200:]
     save_stats()
@@ -1009,6 +1063,126 @@ def gj_end(name,lane,code,why,errs):
     check_suspect(g["kind"],name,os.path.join(LOGS,os.path.splitext(name)[0]+".log"))
     rlog("gpu measure %s kind=%s peak +%.2f GB VRAM (est %.2f GB), +%.2f GB RAM, solo=%s used=%s -> reserve now %s lane=%s"%(name,g["kind"],d/1024,est/1024,r/1024,g["solo"],use,("%.2f GB VRAM / %.2f GB RAM"%(res[0]/1024,res[1]/1024)) if res else "unmeasured",lane))
     return g
+# ---- v5.6.3 outside GPU processes ----
+OUTSIDE_LOGGED=[False]
+def gpu_pids():
+    """{pid: process name} of the processes using the GPU, or None when nvidia-smi is unavailable."""
+    fake=os.environ.get("RUNNER_FAKE_GPU_PIDS_FILE")
+    if fake is not None:
+        if not os.path.exists(fake): return None
+        out={}
+        for l in open(fake,encoding="utf-8").read().splitlines():
+            a=l.split(None,1)
+            if a and a[0].isdigit(): out[int(a[0])]=a[1].strip() if len(a)>1 else "?"
+        return out
+    p=smi_path()
+    if not p: return None
+    out={}
+    try:
+        r=subprocess.run([p,"--query-compute-apps=pid,process_name","--format=csv,noheader"],capture_output=True,text=True,timeout=20,creationflags=CNW,stdin=subprocess.DEVNULL)
+        if r.returncode!=0: return None
+        for l in r.stdout.splitlines():
+            a=[x.strip() for x in l.split(",",1)]
+            if a and a[0].isdigit(): out[int(a[0])]=os.path.basename(a[1]) if len(a)>1 else "?"
+        r=subprocess.run([p],capture_output=True,text=True,timeout=20,creationflags=CNW,stdin=subprocess.DEVNULL)
+        for l in r.stdout.splitlines():   # the process table of plain nvidia-smi, types C, G and C+G
+            mm=re.match(r"^\|\s*\d+\s+\S+\s+\S+\s+(\d+)\s+(C|G|C\+G)\s+(.+?)\s+(?:N/A|\d+MiB)\s*\|",l)
+            if mm: out.setdefault(int(mm.group(1)),os.path.basename(mm.group(3).strip()))
+    except Exception: return None
+    return out
+def runner_job_pids():
+    """Pids of every running runner job and of their child processes."""
+    try: parents=process_parents()
+    except Exception: parents={}
+    with STATE: roots=[p for p in RPID.values() if p]
+    kids={}
+    for c,pp in parents.items(): kids.setdefault(pp,[]).append(c)
+    seen=set(roots); todo=list(roots)
+    while todo:
+        for c in kids.get(todo.pop(),[]):
+            if c not in seen: seen.add(c); todo.append(c)
+    return seen
+def process_parents():
+    """{pid: parent pid} for all processes."""
+    out={}
+    if IS_NT:
+        class PE(ctypes.Structure):
+            _fields_=[("dwSize",ctypes.c_ulong),("cntUsage",ctypes.c_ulong),("th32ProcessID",ctypes.c_ulong),("th32DefaultHeapID",ctypes.c_size_t),
+                      ("th32ModuleID",ctypes.c_ulong),("cntThreads",ctypes.c_ulong),("th32ParentProcessID",ctypes.c_ulong),("pcPriClassBase",ctypes.c_long),
+                      ("dwFlags",ctypes.c_ulong),("szExeFile",ctypes.c_wchar*260)]
+        k32=ctypes.windll.kernel32; k32.CreateToolhelp32Snapshot.restype=ctypes.c_void_p
+        h=k32.CreateToolhelp32Snapshot(2,0)
+        if not h or h==ctypes.c_void_p(-1).value: return out
+        try:
+            e=PE(); e.dwSize=ctypes.sizeof(PE); ok=k32.Process32FirstW(ctypes.c_void_p(h),ctypes.byref(e))
+            while ok:
+                out[int(e.th32ProcessID)]=int(e.th32ParentProcessID); ok=k32.Process32NextW(ctypes.c_void_p(h),ctypes.byref(e))
+        finally: k32.CloseHandle(ctypes.c_void_p(h))
+    else:
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try: out[int(d)]=int(open("/proc/%s/stat"%d).read().rsplit(")",1)[1].split()[1])
+                except Exception: pass
+    return out
+def outside_check(names,start=None):
+    """Snapshot (start=<job>) or re-check the GPU pids. A new pid outside every runner job's process tree marks unmeasured runs unclean."""
+    gp=gpu_pids()
+    if gp is None:
+        if not OUTSIDE_LOGGED[0]: OUTSIDE_LOGGED[0]=True; rlog("outside GPU process check skipped: nvidia-smi process list unavailable")
+        return
+    if start is not None:
+        GJ[start]["out_pids"]=set(gp); return
+    with STATE: meas=[(k,GJ[k]) for k in names if GJ.get(k) and GJ[k].get("measuring") and not GJ[k].get("outside")]
+    own=None
+    for k,g in meas:
+        if g.get("out_pids") is None: g["out_pids"]=set(gp); continue
+        new=[p for p in gp if p not in g["out_pids"]]
+        if not new: continue
+        if own is None: own=runner_job_pids()
+        bad=sorted(p for p in new if p not in own)
+        g["out_pids"]|=set(p for p in new if p in own)
+        if bad:
+            reason="outside GPU process %s"%", ".join("%s/%d"%(gp[p],p) for p in bad)
+            with STATE: g["outside"]=reason
+            rlog("gpu measure %s: run will not count, %s"%(k,reason))
+# ---- v5.6.3 overestimate reset ----
+OVER_RATIO=float(os.environ.get("RUNNER_OVERESTIMATE_RATIO") or 2.0)
+OVER_S=float(os.environ.get("RUNNER_OVERESTIMATE_S") or 60.0)
+OVER_SINCE=[None]
+def raw_estimate(kind):
+    """p95 of a kind's last 20 clean samples, without margin, bumps or floor; None when unmeasured."""
+    with STATS_LOCK:
+        k=STATS_MEM["kinds"].get(kind)
+        runs=[r for r in counted_runs(k) if r.get("use")][-20:] if k else []
+    return p95([rec_vram(r) for r in runs]) if runs else None
+def overestimate_check(names,s,now=None):
+    """Reset the kinds of all running gpu jobs when their raw estimates sum to over OVER_RATIO times the used memory for OVER_S."""
+    now=time.time() if now is None else now
+    with STATE: kinds=[GJ[k]["kind"] for k in names if GJ.get(k)]
+    if len(kinds)<2 or not s:
+        OVER_SINCE[0]=None; return
+    total=sum(e for e in (raw_estimate(k) for k in kinds) if e is not None)
+    used=float(s["used"])
+    if total<=OVER_RATIO*used:
+        OVER_SINCE[0]=None; return
+    if OVER_SINCE[0] is None: OVER_SINCE[0]=now; return
+    if now-OVER_SINCE[0]<OVER_S: return
+    OVER_SINCE[0]=None
+    reset=[]
+    with STATS_LOCK:
+        for kind in sorted(set(kinds)):
+            if kind=="unknown": continue
+            k=STATS_MEM["kinds"].setdefault(kind,{"runs":[]})
+            k["reset_after"]=len(k.get("runs",[])); k["reset_t"]=time.strftime("%Y-%m-%d %H:%M:%S"); reset.append(kind)
+    save_stats()
+    started=[]
+    with STATE:
+        for n,g in GJ.items():
+            if g and g["kind"] in reset and not g.get("measuring"):
+                g["measuring"]=True; g["alone"]=True; g["disturbed"]=False; g["outside"]=None
+                started.append(n)
+    for n in started: outside_check([],start=n)
+    rlog("OVERESTIMATE RESET: sum %.0f MB vs used %.0f MB, kinds reset: %s"%(total,used,", ".join(reset)))
 def gpu_monitor():
     last_spill=0.0
     while True:
@@ -1026,6 +1200,8 @@ def gpu_monitor():
                     if s and g["peak_used"] is not None: g["peak_used"]=max(g["peak_used"],s["used"])
                     if m and g["min_avail"] is not None: g["min_avail"]=min(g["min_avail"],m["avail"])
                     if m: g["hiload"]=(g["hiload"]+1) if m["load"]>=96 else 0
+            outside_check(names)
+            overestimate_check(names,s)
             for k in names:
                 g=GJ.get(k)
                 if g and g["hiload"]>=8: flag(k,lanes.get(k,"gpu"),"swap","system RAM at %.0f%% for 16 s+ while it runs (runaway paging); Windows is swapping"%(m["load"] if m else -1))
@@ -1159,6 +1335,7 @@ def run_job(name,run,lane,to):
                 save_stats(); rlog("requeued %s once after OOM; it runs %s lane=%s"%(name,"alone" if requeue_solo else "normally (not alone), newer job %s is blamed"%blame["blamed"],lane))
     except Exception: rlog("run_job error %s: %s"%(name,traceback.format_exc().replace("\n"," | ")))
     finally:
+        gpu_job_ended(name,lane)
         rlog("done %s exit %s lane=%s"%(name,code,lane))
         if errs: rlog("job %s ended with runner errors: %s lane=%s"%(name,", ".join(sorted(errs)),lane))
         notify(name,lane,code,why,time.time()-t0,lp,pref,errs,kind)
@@ -1227,6 +1404,11 @@ def schedule():
                 t0=HOLD0.pop(name); WAITLOG.pop(name+"|goose",None)
                 with open(lp,"a",encoding="utf-8") as lf: lf.write(time.strftime("%H:%M:%S ")+"HOLD released: Goose is done; held %.1f min\n"%((now-t0)/60))
                 rlog("%s released after %.1f min held for Goose lane=%s"%(name,(now-t0)/60,lane))
+            if lane=="resolve" and running:
+                with STATE: unm=[k for k,v in running.items() if v=="gpu" and (GJ.get(k) or {}).get("measuring")]
+                if unm:
+                    if WAITLOG.get(name+"|unm",0)+60<now: WAITLOG[name+"|unm"]=now; rlog("%s waiting: unmeasured gpu job %s runs, no new gpu or resolve job starts meanwhile lane=resolve"%(name,", ".join(unm)))
+                    ahead+=1; continue
             if lane=="resolve" and heavy!="no" and goose!="owner":
                 vm=vram_mb()
                 if vm is not None and vm[0]<vram*1024.0<=vm[1]: goose_preempt(name,lp,vram*1024.0,vm)
@@ -1251,7 +1433,9 @@ def schedule():
             rlog("GPU ADMIT %s %s solo=%s lane=gpu"%(name,msg,g["solo"]))
         elif lane=="resolve":
             with STATE:
-                for k in GJ: GJ[k]["solo"]=False
+                for k in GJ:
+                    GJ[k]["solo"]=False
+                    if GJ[k].get("measuring"): GJ[k]["disturbed"]=True
         with STATE:
             RUN[name]=lane
             if goose=="owner": GOOSE_OWN.add(name)

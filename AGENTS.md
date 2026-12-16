@@ -51,7 +51,9 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics-card admission and model jobs
 
-The runner (`runner/job_runner.py`, v5.6.2) decides how many gpu-lane jobs run together from measured graphics memory.
+The runner (`runner/job_runner.py`, v5.6.3) decides how many gpu-lane jobs run together from measured graphics memory.
+
+The design builds on a simple manual check: compare graphics-memory use before and after starting an application, and the difference is what it needs. The runner does this check by itself. It records each job's peak rise over the card's level at the job's start, counts only clean runs in which nothing else started or stopped, and resets estimates that drift too high.
 
 ### Lanes and parallel gpu-lane jobs
 
@@ -72,27 +74,45 @@ Since v5.6.2, the kind key also includes the model, as `<kind tag>[:<role>]@<mod
 - The runner reads that model's digest from Ollama `GET /api/tags`, which works without loading the model, and `model12` is the first 12 hex characters of the digest. When Ollama is unreachable or the model is not listed, `model12` is the model name instead, and the runner logs that.
 - For whisper, demucs or another model file, the job names the file with `# runner-model-file: <path>`. Then `model12` is the first 12 hex characters of the file's SHA-256 hash. The runner caches the hash by path, size and modification time, so it hashes each file only once.
 - Other jobs that do not use Ollama keep their current key.
-- The kind key includes the model digest, so a model swap or a new quantization starts fresh measurements. A new key starts unmeasured, so its first run is alone, as before.
+- The kind key includes the model digest, so a model swap or a new quantization starts fresh measurements. A new key starts unmeasured, so its first run follows the rules for unmeasured jobs in [When a gpu-lane job starts](#when-a-gpu-lane-job-starts).
 - Put every setting that changes memory use into the kind tag itself, for example `# runner-kind: vision:p4`.
 - The runner log and `gpu_kind_stats.json` show the full key. Older stats entries stay in the file, but the runner no longer uses them.
 
 When a gpu-lane job ends, the runner records the job's peak graphics-memory increase over the level at its start, and its peak system-memory increase. Since v5.6.1, the record of a job that uses Ollama is the same increase, with nothing added for a model that was already loaded.
 
-A clean solo run is a run with no other gpu-lane or resolve-lane job, exit 0, and no out-of-memory, spill, or swap error. A kind is unmeasured until it has one.
+A clean run of a measured kind is a solo run: no other gpu-lane or resolve-lane job runs at any time during it, the job exits 0, and no out-of-memory, spill, or swap error occurs.
 
-For a measured kind, the reservation is the 95th percentile of its last 20 clean solo runs, plus any error bump (see [Errors, blame, and bumps](#errors-blame-and-bumps)). Since v5.6.2, each record counts with the job's own increase, `vram_delta_mb`, when the record stores it, and with `vram_mb` otherwise. The graphics-memory reservation is at least 256 megabytes (MB).
+Since v5.6.3, a run of an unmeasured kind counts as clean when all of these hold:
+
+- The job exits 0, and no out-of-memory, spill, or swap error occurs.
+- No other gpu-lane or resolve-lane job starts or finishes during the run. Jobs that were already running when it started and keep running do not spoil it.
+- No graphics-card (GPU) process outside the runner starts during the run. At the start of the run, the runner records the process ids (pids) that use the graphics card, from `nvidia-smi`, and checks them again every 2s. A new pid that does not belong to a runner job's process tree makes the run unclean, with the reason `outside GPU process <name>/<pid>` in the record. Without `nvidia-smi`, the runner skips this check and logs that.
+
+A kind is unmeasured until it has one clean run.
+
+For a measured kind, the reservation is the 95th percentile of its last 20 clean runs, plus any error bump (see [Errors, blame, and bumps](#errors-blame-and-bumps)). Since v5.6.2, each record counts with the job's own increase, `vram_delta_mb`, when the record stores it, and with `vram_mb` otherwise. The graphics-memory reservation is at least 256 megabytes (MB).
+
+### Overestimate reset
+
+Since v5.6.3, the runner corrects estimates that are too high, for example after another application loaded a model during a measured run. While 2 or more gpu-lane jobs run, it compares the sum of their raw estimates (p95 of clean samples, without margin, bumps, or floor) with the card's used memory.
+
+If the sum stays above 2 times the used memory for 60s, it marks the kinds of all running gpu-lane jobs unmeasured, keeping their records behind a reset marker so earlier samples stop counting. Those kinds are then measured again under the unmeasured rules.
 
 ### When a gpu-lane job starts
 
-- An unmeasured or unknown kind runs alone. It waits until no other gpu-lane job runs, and other gpu-lane jobs wait while it runs. A job requeued to run alone after an out-of-memory error does the same.
+- Since v5.6.3, nothing new starts while an unmeasured or unknown job runs. No gpu-lane or resolve-lane job starts until it ends, so at most one unmeasured job runs at a time.
+- An unmeasured or unknown job starts beside jobs that are already running when the usual checks pass: the card and processor are below 95% busy, and free graphics memory covers its requested graphics memory plus the 1.5 gigabyte (GB) margin.
+- A job requeued to run alone after an out-of-memory error still runs alone. It waits until no other gpu-lane job runs, and other gpu-lane jobs wait while it runs.
 - A measured kind starts beside running gpu-lane jobs when free graphics memory, minus what running gpu-lane jobs were promised but have not used yet, covers its reservation plus a 1.5 gigabyte (GB) margin.
 - Free system memory must also cover the kind's system-memory reservation plus a 2 GB margin. The system-memory check holds the job back only while another gpu-lane job runs.
 - A gpu-lane job that has waited 10m holds back later gpu-lane jobs until it starts.
 
 ```mermaid
 flowchart TD
-  Q[Queued gpu-lane job] --> K{Kind measured, and not marked to run alone?}
-  K -- no --> A[Wait until no gpu-lane job runs, then run alone]
+  Q[Queued gpu-lane job] --> U{An unmeasured job runs, or this job is marked to run alone and another gpu-lane job runs?}
+  U -- yes --> W[Wait]
+  U -- no --> K{Kind measured?}
+  K -- no --> B
   K -- yes --> B{Another gpu-lane job runs, and the card or processor is at 95% or more?}
   B -- yes --> W[Wait]
   B -- no --> F{Free graphics memory minus promised memory covers the reservation plus 1.5 GB?}
@@ -140,6 +160,8 @@ Follow this sequence for model work on Ollama:
 4. When worker jobs fail with code 75, run the load job again, then resubmit those worker jobs, so their work is not lost.
 5. Submit the worker jobs together. The runner's admission decides how many of them run in parallel, from their measured reservations.
 
+Since v5.6.3, a new worker kind gets measured without a deadlock. On the first wave, the new load job runs alone and is measured. The new worker waits while that unmeasured load job runs, then starts after it ends, finds no model, and exits 75. On the next wave, the load job is measured, so the unmeasured worker starts beside it while the model stays loaded, and that run measures the worker.
+
 ### Example jobs
 
 A load job:
@@ -165,6 +187,7 @@ def expires_at():
     return None
 
 post("/api/generate", {"model": MODEL, "keep_alive": KEEP})   # load only, no prompt
+print("MODEL LOADED", flush=True)
 start = last_used = time.time(); seen = expires_at()
 while True:
     time.sleep(POLL_S)
