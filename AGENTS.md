@@ -53,6 +53,14 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 - For a usage analysis, total turns, tool calls, and run time per category from session logs, and always include the main agent's own turns as a `main` category.
 - Policy.
 
+## Parallel sessions and tabs
+
+- When work splits into streams that should stay separate — for example the human is steering one design thread while another stream needs long autonomous work, two serial queues that must not stomp each other, or a decision-blocked land next to unrelated Q&A — the agent proposes that the human open a new session tab (or Project child / split) for one of the streams, instead of mixing them in one prompt thread.
+- Propose early, as soon as the split is clear. Do not wait for the human to ask.
+- Keep short status, FAQ answers, and pure background worker reports that need no human steering in the current session.
+- Do not propose a new tab for every minor update or when a background worker with no human conversation is enough.
+- Policy.
+
 ## Section use in large docs
 
 - When the main agent session or a helper works from a large skill or doc, over about 50,000 characters, it logs which sections it opens. A doc that size is too large to keep in context whole, so the agent reads it section by section. The log shows which sections are rarely needed.
