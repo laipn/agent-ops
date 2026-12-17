@@ -1,7 +1,18 @@
-# Hidden lane-based job runner v6.0.1.
+# Hidden lane-based job runner v6.0.2.
 # v6.0.0: ADAPTIVE GPU WORKERS. The gpu lane no longer estimates graphics memory. Each gpu job kind keeps its own worker count,
 #    num_workers, and the runner finds it by trying: it adds one worker while there is room and takes workers away as soon as the
 #    computer shows overload (additive increase; the decrease goes straight to the worker count that is still running).
+# v6.0.2: PASSIVE GPU-SATURATION STEP-DOWN. VRAM caps how many workers fit; GPU use decides how many are useful. When a kind runs
+#    num_workers > 1 jobs, none of them in a probe window, nothing of the kind started or was killed in the last RUNNER_GPU_SAT_WINDOW_S
+#    (60 s), and the average GPU use over that window (at least half of its 2 s samples) is >= RUNNER_GPU_SAT_UTIL (95%), the runner
+#    lowers num_workers by 1 without killing anything: the next worker that ends is simply not replaced. It records trimmed_from and
+#    trimmed_at, and starts a fresh window. It never trims below 1.
+#    ANTI-OSCILLATION: when GPU use later drops below RUNNER_GPU_UTIL_FULL (85%) and a probe raises num_workers back to trimmed_from,
+#    the kind gets trim_locked with trim_locked_at, so it does not trim that count again. The trim lock clears after
+#    RUNNER_UNLOCK_IDLE_S (1800 s) with no running or queued jobs of the kind, RUNNER_UNLOCK_AFTER_S (3600 s) after trim_locked_at, or
+#    when num_workers changes for another reason (an overload, or a probe above trimmed_from).
+#    VRAM LOCK AND TRIMS: a VRAM lock also stores locked_workers, the num_workers at lock time. After a passive trim below it, the kind
+#    may probe back up to locked_workers, never past it. An overload clears trimmed_from and the trim lock.
 # v6.0.1: LOCK THE CEILING replaces the v6.0.0 exponential probe backoff.
 #    STATE: gpu_workers.json beside the runner. Per kind: num_workers (starts at 1, floor 1, ceiling RUNNER_GPU_MAX when set, else
 #    RUNNER_GPU_MAX_WORKERS, default 8), last_probe_at, probing and probe_until, and when the ceiling is locked: locked, locked_at
@@ -159,7 +170,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v6.0.1"
+VER="v6.0.2"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -594,6 +605,8 @@ UNLOCK_JUMP_MB=_envf("RUNNER_UNLOCK_FREE_VRAM_JUMP_MB",2048)
 UNLOCK_IDLE_S=_envf("RUNNER_UNLOCK_IDLE_S",1800)
 UNLOCK_CHECK_S=_envf("RUNNER_UNLOCK_CHECK_S",10)
 UNLOCK_AFTER_S=_envf("RUNNER_UNLOCK_AFTER_S",3600)
+SAT_UTIL=_envf("RUNNER_GPU_SAT_UTIL",95)
+SAT_WINDOW_S=_envf("RUNNER_GPU_SAT_WINDOW_S",60)
 PROBE_WINDOW_S=_envf("RUNNER_PROBE_WINDOW_S",60)
 UTIL_FULL=_envf("RUNNER_GPU_UTIL_FULL",85)
 UTIL_WINDOW_S=_envf("RUNNER_GPU_UTIL_WINDOW_S",20)
@@ -811,7 +824,7 @@ def overload_now():
 def probe_ok(kind,k,n,now):
     """(True, note) when the active kind may probe num_workers + 1 now, else (False, why not)."""
     if k["num_workers"]>=kmax(kind): return False,("an unknown kind runs one job at a time" if kind=="unknown" else "at the ceiling of %d workers"%kmax(kind))
-    if k.get("locked"): return False,"ceiling locked at %d since %s%s"%(k["num_workers"],time.strftime("%H:%M:%S",time.localtime(float(k.get("locked_at") or 0))),
+    if k.get("locked") and k["num_workers"]>=int(k.get("locked_workers") or k["num_workers"]): return False,"ceiling locked at %d since %s%s"%(k["num_workers"],time.strftime("%H:%M:%S",time.localtime(float(k.get("locked_at") or 0))),
         (" (free VRAM then %.0f MB; unlocks at %.0f MB more, or after %gs idle or %gs locked)"%(float(k["locked_free_vram_mb"]),UNLOCK_JUMP_MB,UNLOCK_IDLE_S,UNLOCK_AFTER_S)) if k.get("locked_free_vram_mb") is not None else (" (free VRAM was unreadable; unlocks after %gs idle or %gs locked)"%(UNLOCK_IDLE_S,UNLOCK_AFTER_S)))
     if k.get("probing"): return False,"probe window open for %.0fs more"%max(0.0,float(k.get("probe_until") or 0)-now)
     lp_=float(k.get("last_probe_at") or 0)
@@ -824,6 +837,39 @@ def probe_ok(kind,k,n,now):
     if c<UTIL_MIN_SAMPLES: return False,"GPU use unreadable (%d samples in %gs)"%(c,UTIL_WINDOW_S)
     if u>=UTIL_FULL: return False,"GPU use %.0f%% over %gs is full (>= %g%%)"%(u,UTIL_WINDOW_S,UTIL_FULL)
     return True,"GPU use %.0f%% over %gs"%(u,UTIL_WINDOW_S)
+def clear_trim(k):
+    for f in ("trimmed_from","trimmed_at","trim_locked","trim_locked_at","trim_idle_since"): k.pop(f,None)
+SAT_FROM={}   # kind -> start of the current saturation window (after a trim, a start or a kill)
+def sat_avg(kind,now):
+    t0=max(now-SAT_WINDOW_S,SAT_FROM.get(kind,0.0),CHANGED.get(kind,0.0))
+    xs=[s for s in GPU_SAMPLES if s.get("util") is not None and s["t"]>t0]
+    full=t0<=now-SAT_WINDOW_S+SAMPLE_S and bool(xs) and min(x["t"] for x in xs)<=now-SAT_WINDOW_S+2*SAMPLE_S
+    return ((sum(x["util"] for x in xs)/len(xs)) if xs else None),len(xs),full
+def trim_tick(now=None):
+    """v6.0.2: passively lower num_workers by 1 when the GPU stays saturated. Never kills. Never raises."""
+    now=time.time() if now is None else now
+    try:
+        kind=active_kind()
+        if kind is None or kind=="unknown": return None
+        logs=[]
+        with CTRL:
+            k=kstate(kind); nw=k["num_workers"]
+            if nw<=1 or len(gpu_running(kind))!=nw: return None
+            if k.get("probing") and now<float(k.get("probe_until") or 0): return None
+            if k.get("trim_locked"): return None
+            if now-CHANGED.get(kind,0.0)<SAT_WINDOW_S or now-SAT_FROM.get(kind,0.0)<SAT_WINDOW_S: return None
+            if overload_now(): return None
+            u,c,full=sat_avg(kind,now)
+            if not full or c<max(UTIL_MIN_SAMPLES,int(SAT_WINDOW_S/SAMPLE_S/2)) or u is None or u<SAT_UTIL: return None
+            k["num_workers"]=nw-1; k["trimmed_from"]=nw; k["trimmed_at"]=now; SAT_FROM[kind]=now
+            save_wstate()
+            logs.append("GPU SATURATION TRIM kind=%s: GPU use %.0f%% over %gs (>= %g%%) with %d workers; num_workers %d -> %d, no job killed: the next worker that ends is not replaced lane=gpu"%(kind,u,SAT_WINDOW_S,SAT_UTIL,nw,nw,nw-1))
+        for l in logs: rlog(l)
+        return kind
+    except Exception as e:
+        try: rlog("gpu saturation trim failed: %s"%type(e).__name__)
+        except Exception: pass
+        return None
 def probe_tick(now=None):
     """Close probe windows that ended with no overload: keep the higher count."""
     now=time.time() if now is None else now; done=[]
@@ -852,7 +898,7 @@ def unlock_tick(now=None,force=False):
     if not force and now-LAST_UNLOCK_CHECK[0]<UNLOCK_CHECK_S: return
     LAST_UNLOCK_CHECK[0]=now
     try:
-        with CTRL: locked=[kd for kd,k in WS["kinds"].items() if isinstance(k,dict) and k.get("locked")]
+        with CTRL: locked=[kd for kd,k in WS["kinds"].items() if isinstance(k,dict) and (k.get("locked") or k.get("trim_locked"))]
         if not locked: return
         busy=set(g["kind"] for _,g in gpu_running())|queued_gpu_kinds()
         with STATE: busy|=set(g["kind"] for g in GJ.values())
@@ -861,7 +907,17 @@ def unlock_tick(now=None,force=False):
             changed=False
             for kd in locked:
                 k=WS["kinds"].get(kd)
-                if not isinstance(k,dict) or not k.get("locked"): continue
+                if not isinstance(k,dict): continue
+                if k.get("trim_locked"):
+                    if kd in busy: k.pop("trim_idle_since",None)
+                    elif k.get("trim_idle_since") is None: k["trim_idle_since"]=now; changed=True
+                    tw=None
+                    if k.get("trim_idle_since") is not None and now-float(k["trim_idle_since"])>=UNLOCK_IDLE_S: tw="idle for %.0f min"%((now-float(k["trim_idle_since"]))/60.0)
+                    elif UNLOCK_AFTER_S>0 and now-float(k.get("trim_locked_at") or now)>=UNLOCK_AFTER_S: tw="trim locked %.0f min ago (time limit %gs)"%((now-float(k.get("trim_locked_at") or now))/60.0,UNLOCK_AFTER_S)
+                    if tw:
+                        clear_trim(k); changed=True
+                        logs.append("GPU TRIM UNLOCK kind=%s: %s; saturation trims at num_workers %d are allowed again lane=gpu"%(kd,tw,k["num_workers"]))
+                if not k.get("locked"): continue
                 if kd in busy: k.pop("idle_since",None)
                 elif k.get("idle_since") is None: k["idle_since"]=now; changed=True
                 why=None
@@ -875,7 +931,7 @@ def unlock_tick(now=None,force=False):
                 if why is None and UNLOCK_AFTER_S>0 and now-float(k.get("locked_at") or now)>=UNLOCK_AFTER_S:
                     why="locked %.0f min ago (time limit %gs)"%((now-float(k.get("locked_at") or now))/60.0,UNLOCK_AFTER_S)
                 if why:
-                    for f in ("locked_at","locked_free_vram_mb","locked_free_pending","idle_since"): k.pop(f,None)
+                    for f in ("locked_at","locked_free_vram_mb","locked_free_pending","locked_workers","idle_since"): k.pop(f,None)
                     k["locked"]=False; changed=True
                     logs.append("GPU UNLOCK kind=%s: %s; num_workers %d may probe up again lane=gpu"%(kd,why,k["num_workers"]))
             if changed: save_wstate()
@@ -925,8 +981,15 @@ def gpu_admit(name,src,lp,vram,goose,now=None):
             ok,why=probe_ok(kind,k,n,now)
             if not ok: return False,"full","%s: %d of num_workers %d running; no probe: %s"%(tag,n,k["num_workers"],why),info
             k["num_workers"]+=1; k["probing"]=True; k["probe_until"]=now+PROBE_WINDOW_S; k["last_probe_at"]=now
+            extra=""
+            tf=k.get("trimmed_from")
+            if tf is not None and k["num_workers"]==int(tf):
+                k["trim_locked"]=True; k["trim_locked_at"]=now; k.pop("trim_idle_since",None)
+                extra="; back at the count trimmed for GPU saturation, so saturation trims at %d are off until the trim lock clears"%k["num_workers"]
+            elif tf is not None and k["num_workers"]>int(tf): clear_trim(k)
+            if k.get("locked"): extra+="; VRAM ceiling %d"%int(k.get("locked_workers") or k["num_workers"])
             save_wstate()
-            cat="probe"; msg="%s: PROBE num_workers %d -> %d (%s); probe window %gs"%(tag,n,k["num_workers"],why,PROBE_WINDOW_S)
+            cat="probe"; msg="%s: PROBE num_workers %d -> %d (%s); probe window %gs%s"%(tag,n,k["num_workers"],why,PROBE_WINDOW_S,extra)
         ACTIVE["kind"]=kind
         if act is None:
             SIG["ol_base"]=set(x for x in ollama_spills() if " on :11434 " in x); SIG["ol_new"]=None; SIG["ol_t"]=0.0
@@ -959,6 +1022,8 @@ def overload(status,msg,now=None,kind=None,gone=None):
             k["locked_free_vram_mb"]=(float(smp["free"]) if smp else None)
             if smp is None: k["locked_free_pending"]=True
             else: k.pop("locked_free_pending",None)
+        k["locked_workers"]=k["num_workers"]
+        clear_trim(k)
         lk=k.get("locked_free_vram_mb")
         if victim or gone:
             CHANGED[kind]=now; SIG["settle_until"]=now+SETTLE_S; SIG["swap_since"]=None; SIG["shared_since"]=None
@@ -1087,7 +1152,7 @@ def gpu_tick(now=None):
     s=gpu_sample(); m=mem_status()
     if s:
         s=dict(s); s["t"]=now; GPU_SAMPLES.append(s)
-        GPU_SAMPLES[:]=[x for x in GPU_SAMPLES if x["t"]>now-max(60.0,UTIL_WINDOW_S*2)]
+        GPU_SAMPLES[:]=[x for x in GPU_SAMPLES if x["t"]>now-max(60.0,UTIL_WINDOW_S*2,SAT_WINDOW_S+4.0)]
     if m:
         SIG["ram_load"]=m["load"]
         if m["load"]>=SWAP_LOAD:
@@ -1143,6 +1208,7 @@ def gpu_tick(now=None):
         if ev[0]!="oom":
             for k in names: flag(k,lanes.get(k,"gpu"),ev[0],ev[1])
         victim=overload(ev[0],ev[1],now)
+    if not ev: trim_tick(now)
     probe_tick(now); unlock_tick(now)
     return victim
 def gpu_monitor():

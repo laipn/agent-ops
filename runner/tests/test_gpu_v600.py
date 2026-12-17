@@ -1,4 +1,4 @@
-"""Tests for runner v6.0.1: the per-kind adaptive num_workers loop of the gpu lane.
+"""Tests for runner v6.0.2: the per-kind adaptive num_workers loop of the gpu lane.
 
   python -m pytest runner/tests            # or: python runner/tests/test_gpu_v600.py
 
@@ -62,7 +62,8 @@ def teardown_module(module=None):
 # ---- defaults and the start ----
 def test_version_and_defaults():
     m = load()
-    assert m.VER == "v6.0.1"
+    assert m.VER == "v6.0.2"
+    assert (m.SAT_UTIL, m.SAT_WINDOW_S) == (95.0, 60.0)
     assert (m.GPU_MAX_WORKERS, m.PROBE_COOLDOWN_S, m.PROBE_WINDOW_S) == (8, 30.0, 60.0)
     assert (m.UNLOCK_JUMP_MB, m.UNLOCK_IDLE_S, m.UNLOCK_AFTER_S) == (2048.0, 1800.0, 3600.0)
     assert not hasattr(m, "PROBE_BASE_S") and not hasattr(m, "PROBE_MAX_S")
@@ -336,6 +337,121 @@ def test_oom_crash_alone_is_a_floor_warning():
     assert m.overload("oom", "CUDA out of memory", now, kind=KIND, gone="c.py") is None
     assert [n[:2] for n in m.notes] == [("c.py", "overload_floor")]
 
+# ---- v6.0.2 passive GPU-saturation step-down ----
+def sat_samples(m, now, util, secs=62.0):
+    m.GPU_SAMPLES[:] = [{"t": now - i * 2.0, "util": util} for i in range(int(secs / 2.0) + 1)]
+
+def sat_setup(m, now, n=3, util=98.0):
+    k = m.kstate(KIND); k["num_workers"] = n
+    for i in range(n): running(m, "s%d.py" % i, t0=now - 300 + i)
+    m.CHANGED[KIND] = now - 300
+    m.SAT_FROM.clear()
+    sat_samples(m, now, util)
+    return k
+
+def finish_one(m, name):
+    with m.STATE: m.GJ.pop(name, None); m.RUN.pop(name, None)
+
+def test_passive_trim_after_60s_saturated_without_kill():
+    m = load(); now = time.time()
+    k = sat_setup(m, now, n=3)
+    assert m.trim_tick(now) == KIND
+    assert k["num_workers"] == 2 and k["trimmed_from"] == 3 and abs(k["trimmed_at"] - now) < 1e-6
+    assert not m.KILLREQ and len(m.gpu_running(KIND)) == 3       # nothing killed
+    assert "GPU SATURATION TRIM kind=" + KIND in rlog_text(m)
+    sat_samples(m, now + 70, 98.0)
+    assert m.trim_tick(now + 70) is None and k["num_workers"] == 2   # no second trim while the extra worker still runs
+
+def test_no_trim_before_full_window_or_below_95_or_at_floor():
+    m = load(); now = time.time()
+    k = sat_setup(m, now, n=3)
+    sat_samples(m, now, 98.0, secs=40.0)
+    assert m.trim_tick(now) is None and k["num_workers"] == 3
+    sat_samples(m, now, 92.0)
+    assert m.trim_tick(now) is None and k["num_workers"] == 3
+    m = load(); now = time.time()
+    k = sat_setup(m, now, n=1)
+    assert m.trim_tick(now) is None and k["num_workers"] == 1
+
+def test_no_trim_in_probe_window_or_right_after_a_start():
+    m = load(); now = time.time()
+    k = sat_setup(m, now, n=3); k.update(probing=True, probe_until=now + 30)
+    assert m.trim_tick(now) is None
+    k.update(probing=False); m.CHANGED[KIND] = now - 10
+    assert m.trim_tick(now) is None and k["num_workers"] == 3
+
+def test_stays_at_n_minus_1_while_gpu_at_least_85():
+    m = load(); now = time.time()
+    k = sat_setup(m, now, n=3)
+    assert m.trim_tick(now) == KIND
+    finish_one(m, "s2.py")
+    t = now + 100
+    idle_gpu(m, t, util=90.0)
+    ok, _, msg, _ = admit(m, "n.py", t)
+    assert not ok and k["num_workers"] == 2, msg
+
+def bounce(m, now, vram_locked):
+    k = sat_setup(m, now, n=3)
+    free_vram(m, 3000.0)
+    if vram_locked:
+        k.update(locked=True, locked_at=now - 500, locked_free_vram_mb=3000.0, locked_workers=3)
+    assert m.trim_tick(now) == KIND and k["num_workers"] == 2
+    finish_one(m, "s2.py")
+    t = now + 100
+    idle_gpu(m, t, util=60.0)
+    ok, cat, msg, _ = admit(m, "n.py", t)
+    return k, ok, cat, msg, t
+
+def test_bounce_back_to_n_and_trim_lock_stops_oscillation():
+    for vram_locked in (False, True):
+        m = load(); now = time.time()
+        k, ok, cat, msg, t = bounce(m, now, vram_locked)
+        assert ok and cat == "probe" and k["num_workers"] == 3, (vram_locked, msg)
+        assert k["trim_locked"] is True
+        if vram_locked: assert k["locked"] is True and k["locked_workers"] == 3
+        running(m, "n.py", t0=t)
+        m.probe_tick(t + 61)
+        m.CHANGED[KIND] = t - 300; m.SAT_FROM.clear()
+        sat_samples(m, t + 200, 99.0)
+        assert m.trim_tick(t + 200) is None and k["num_workers"] == 3, vram_locked
+
+def test_locked_ceiling_blocks_probe_past_locked_workers():
+    m = load(); now = time.time()
+    free_vram(m, 3000.0)
+    k = m.kstate(KIND); k.update(num_workers=3, locked=True, locked_at=now - 100, locked_free_vram_mb=3000.0, locked_workers=3)
+    for i in range(3): running(m, "s%d.py" % i, t0=now - 300 + i)
+    idle_gpu(m, now, util=50.0)
+    ok, _, msg, _ = admit(m, "x.py", now)
+    assert not ok and "ceiling locked" in msg and k["num_workers"] == 3
+
+def test_trim_lock_clears_after_1h_or_30min_idle():
+    m = load(); now = time.time()
+    k, ok, cat, msg, t = bounce(m, now, False)
+    assert k["trim_locked"] is True
+    running(m, "n.py", t0=t)
+    m.unlock_tick(t + 3590, force=True)
+    assert k["trim_locked"] is True
+    m.unlock_tick(t + 3601, force=True)
+    assert not k.get("trim_locked") and "trimmed_from" not in k
+    assert "GPU TRIM UNLOCK kind=" + KIND in rlog_text(m)
+    m = load(); now = time.time()
+    k, ok, cat, msg, t = bounce(m, now, False)
+    with m.STATE: m.GJ.clear(); m.RUN.clear()
+    clear_inbox(m)
+    m.unlock_tick(t + 10, force=True)
+    m.unlock_tick(t + 10 + 1801, force=True)
+    assert not k.get("trim_locked")
+
+def test_overload_clears_trim_state_and_sets_locked_workers():
+    m = load(); now = time.time()
+    k, ok, cat, msg, t = bounce(m, now, False)
+    assert k["trim_locked"] is True
+    running(m, "n.py", t0=t)
+    m.SIG["settle_until"] = 0.0
+    m.overload("swap", "system RAM at 97%", t + 70)
+    assert "trim_locked" not in k and "trimmed_from" not in k
+    assert k["locked"] is True and k["locked_workers"] == k["num_workers"] == 2
+
 # ---- the monitor's signals ----
 def tick_setup(m, now, n=3):
     m.kstate(KIND)["num_workers"] = n
@@ -506,7 +622,7 @@ def test_e2e_one_kind_at_a_time_and_state_file():
     lines = txt.splitlines()
     starts = [re.search(r" start (\S+) \(timeout", l).group(1) for l in lines if re.search(r" start \S+ \(timeout", l)]
     assert starts == ["d1.py", "d2.py", "x1.py"], starts
-    assert "gpu kind other:dry is active" in txt and "gpu lane v6.0.1" in txt
+    assert "gpu kind other:dry is active" in txt and "gpu lane v6.0.2" in txt
     st = json.load(open(os.path.join(home, "gpu_workers.json")))
     assert st["kinds"]["other:dry"]["num_workers"] == 1 and st["kinds"]["other:alt"]["num_workers"] == 1
 

@@ -64,7 +64,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics-card workers and model jobs
 
-The runner (`runner/job_runner.py`, v6.0.1) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
+The runner (`runner/job_runner.py`, v6.0.2) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
 
 This pattern is additive increase, multiplicative decrease (AIMD), as in network congestion control. Here the decrease goes straight to the count of jobs still running, instead of halving.
 
@@ -137,6 +137,20 @@ The file also counts, under `requeues`, how often the runner requeued each job. 
 - A job that crashed with an out-of-memory error counts as the removed worker. `num_workers` drops to the count still running, no other job is killed, and the crashed job is requeued.
 - The runner requeues a job at most 3 times (`RUNNER_GPU_REQUEUE_MAX`). After that, the job ends as failed. A requeued run sends no completion webhook; the job's final run does.
 - Every signal locks the kind's ceiling at the `num_workers` it leaves, whether or not a probe window was open, and closes the probe window. A signal at the one-worker floor locks it too.
+
+### Passive trim on graphics-card saturation
+
+Since v6.0.2, the runner lowers a kind's `num_workers` by 1, without killing any job, when the graphics card stays saturated at that count.
+
+- The runner trims a kind only when it meets every condition below:
+  - `num_workers` is above 1, and the running jobs of the kind equal `num_workers`.
+  - No probe window is open, and no job of the kind started or was killed in the last 60s.
+  - No overload is current, and the kind is not trim-locked at this count.
+- The trim happens when average graphics-card use over the last 60s (`RUNNER_GPU_SAT_WINDOW_S`) is at least 95% (`RUNNER_GPU_SAT_UTIL`). The samples must cover that window.
+- A trim kills nothing. The next worker that ends is not replaced, so the running count falls to the new `num_workers`. The runner records `trimmed_from` and `trimmed_at`, restarts the saturation window, and logs `GPU SATURATION TRIM`. It never trims below 1.
+- At the lower count, the kind stays there while graphics-card use stays at or above 85%. After another full 60s at or above 95%, the runner trims the kind again while `num_workers` is above 1.
+- When graphics-card use drops below 85% and a probe returns `num_workers` to `trimmed_from`, the runner sets a trim lock. The lock stops the kind from stepping down and back up again and again. A kind whose ceiling an overload locked at `trimmed_from` still probes back up to that locked count, never past it.
+- The trim lock clears on the same rules as a ceiling unlock. It clears after 30m with no running or queued jobs of the kind, or 1h after the trim lock. An overload also clears it, and so does a change of `num_workers` for another reason. The runner logs `GPU TRIM UNLOCK`.
 
 ### Locked ceiling
 
