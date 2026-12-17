@@ -64,7 +64,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics-card workers and model jobs
 
-The runner (`runner/job_runner.py`, v6.0.0) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
+The runner (`runner/job_runner.py`, v6.0.1) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
 
 This pattern is additive increase, multiplicative decrease (AIMD), as in network congestion control. Here the decrease goes straight to the count of jobs still running, instead of halving.
 
@@ -95,11 +95,12 @@ Since v5.6.2, the kind key also includes the model, as `<kind tag>[:<role>]@<mod
 The file `gpu_workers.json` beside the runner holds these fields for each kind:
 
 - `num_workers`: the worker count. It starts at 1, never goes below 1, and never goes above the ceiling.
-- `probe_backoff_s`: the wait between probes. It starts at 30s (`RUNNER_PROBE_BASE_S`), doubles after each failed probe up to 1800s (`RUNNER_PROBE_MAX_S`), and returns to 30s after a clean probe.
-- `next_probe_at`: the earliest time of the next probe.
+- `last_probe_at`: when the kind last probed. The next probe waits for a fixed 30s cooldown (`RUNNER_PROBE_COOLDOWN_S`).
 - `probing` and `probe_until`: whether a probe window is open, and when it closes. A runner restart closes an open window.
+- `locked`: whether the kind's ceiling is locked. A locked kind never probes.
+- `locked_at` and `locked_free_vram_mb`: when the ceiling was locked, and the free graphics memory in megabytes (MB) at that moment. These fields exist only while the kind is locked.
 
-The file also counts, under `requeues`, how often the runner requeued each job. To reset a kind, delete its entry while the runner is stopped. Since v6.0.0, the runner no longer reads `gpu_kind_stats.json`.
+The file also counts, under `requeues`, how often the runner requeued each job. To reset a kind, delete its entry while the runner is stopped. Since v6.0.0, the runner no longer reads `gpu_kind_stats.json`. Since v6.0.1, it drops the v6.0.0 backoff fields from `gpu_workers.json` and keeps each kind's `num_workers`.
 
 ### One kind at a time
 
@@ -111,13 +112,14 @@ The file also counts, under `requeues`, how often the runner requeued each job. 
 
 - A queued job of the active kind starts while fewer than `num_workers` jobs of that kind run.
 - When `num_workers` jobs run and more of the kind wait, the runner probes. It raises `num_workers` by 1 and starts one more job when all of these hold:
+  - The kind's ceiling is not locked.
   - `num_workers` is below the ceiling, and no probe window is open.
-  - `next_probe_at` has passed.
+  - At least 30s (`RUNNER_PROBE_COOLDOWN_S`) have passed since the kind's last probe.
   - No job of the kind started or was killed in the last 20s (`RUNNER_GPU_UTIL_WINDOW_S`).
   - Average graphics-card use over those 20s, from at least 4 samples, is below 85% (`RUNNER_GPU_UTIL_FULL`). A single low sample does not count as room.
   - No overload signal shows.
-- A probe opens a 60s probe window (`RUNNER_PROBE_WINDOW_S`) and sets `next_probe_at` to now plus `probe_backoff_s`.
-- When the window closes with no overload, the kind keeps the higher count, and `probe_backoff_s` returns to 30s.
+- A probe opens a 60s probe window (`RUNNER_PROBE_WINDOW_S`).
+- When the window closes with no overload, the kind keeps the higher count.
 
 ### Overload signals
 
@@ -134,7 +136,20 @@ The file also counts, under `requeues`, how often the runner requeued each job. 
 - For 20s after a kill (`RUNNER_OVERLOAD_SETTLE_S`), the runner ignores new signals so memory can settle. A signal that persists after that kills the next newest job.
 - A job that crashed with an out-of-memory error counts as the removed worker. `num_workers` drops to the count still running, no other job is killed, and the crashed job is requeued.
 - The runner requeues a job at most 3 times (`RUNNER_GPU_REQUEUE_MAX`). After that, the job ends as failed. A requeued run sends no completion webhook; the job's final run does.
-- A signal during a probe window doubles `probe_backoff_s`. Every signal closes any open probe window and sets `next_probe_at` to now plus `probe_backoff_s`.
+- Every signal locks the kind's ceiling at the `num_workers` it leaves, whether or not a probe window was open, and closes the probe window. A signal at the one-worker floor locks it too.
+
+### Locked ceiling
+
+Since v6.0.1, an overload locks the ceiling instead of starting a backoff timer.
+
+- A locked kind keeps running up to its `num_workers` jobs, but it never probes `num_workers` + 1. Waiting longer never unlocks it on its own, short of the time limit below.
+- The runner unlocks a locked kind when any of these happens:
+  - Live free graphics memory, read with `nvidia-smi`, is at least 2048 MB (2 GB) above `locked_free_vram_mb` (`RUNNER_UNLOCK_FREE_VRAM_JUMP_MB`). A game, Goose or another program has then freed graphics memory.
+  - The kind has had no running or queued jobs for 30m (1800s) (`RUNNER_UNLOCK_IDLE_S`). A ceiling from an earlier session then does not stick.
+  - 1h (3600s) has passed since `locked_at` (`RUNNER_UNLOCK_AFTER_S`), even while a batch keeps running. A one-off spike then cannot pin a long batch.
+- Unlocking clears `locked`, `locked_at` and `locked_free_vram_mb`, and the kind probes again from its current `num_workers`. The runner logs each unlock as `GPU UNLOCK`.
+- When free graphics memory cannot be read at lock time, the lock records none, and only the idle rule or the time limit unlocks it.
+- The runner checks for unlocks every 10s (`RUNNER_UNLOCK_CHECK_S`), also while no gpu-lane job runs.
 - With one job of the kind running, the runner never kills. It writes `GPU OVERLOAD AT FLOOR` to `runner.log` and the job log, and it sends an `overload_floor` notification at most once every 600s per kind (`RUNNER_FLOOR_WARN_S`). The job runs to its end. Typical causes are an Ollama model that alone is too large for the card, for example from its `num_ctx` or `OLLAMA_NUM_PARALLEL` setting, and one job that alone fills system memory.
 - Each running job that saw a signal reports it in its completion notification.
 - Since v5.6.5, when a job that uses Ollama starts while a model on port 11434 is already partly on the processor, the runner writes `WARNING (runner): Ollama model already spilled to CPU/RAM when job started: ...` to `runner.log` and the job log and sends a notification, once per job.
@@ -145,14 +160,17 @@ flowchart TD
   K -- no --> W[Wait]
   K -- yes --> N{Do fewer than num_workers jobs of the kind run?}
   N -- yes --> S[Start]
-  N -- no --> P{Below the ceiling, backoff passed, card use under 85%, and no overload?}
+  N -- no --> P{Ceiling unlocked, below the ceiling, cooldown passed, card use under 85%, and no overload?}
   P -- no --> W
   P -- yes --> I[Raise num_workers by 1, open the probe window, and start]
   O[Overload signal] --> C{Do 2 or more jobs of the kind run?}
   C -- yes --> X[Kill and requeue the newest job, and set num_workers to the count still running]
   C -- no --> F[Warn at the floor and kill nothing]
-  X --> B{Was a probe window open?}
-  B -- yes --> D[Double probe_backoff_s]
+  X --> L[Lock the ceiling at the new num_workers]
+  F --> L
+  L --> U{Free graphics memory up 2 GB, kind idle 30 min, or 1 hour since the lock?}
+  U -- yes --> E[Unlock and probe again from the current num_workers]
+  U -- no --> L
 ```
 
 ### Ollama jobs

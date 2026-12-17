@@ -1,9 +1,11 @@
-# Hidden lane-based job runner v6.0.0.
+# Hidden lane-based job runner v6.0.1.
 # v6.0.0: ADAPTIVE GPU WORKERS. The gpu lane no longer estimates graphics memory. Each gpu job kind keeps its own worker count,
 #    num_workers, and the runner finds it by trying: it adds one worker while there is room and takes workers away as soon as the
 #    computer shows overload (additive increase; the decrease goes straight to the worker count that is still running).
+# v6.0.1: LOCK THE CEILING replaces the v6.0.0 exponential probe backoff.
 #    STATE: gpu_workers.json beside the runner. Per kind: num_workers (starts at 1, floor 1, ceiling RUNNER_GPU_MAX when set, else
-#    RUNNER_GPU_MAX_WORKERS, default 8), probe_backoff_s (starts at RUNNER_PROBE_BASE_S, 30 s), next_probe_at, probing and probe_until.
+#    RUNNER_GPU_MAX_WORKERS, default 8), last_probe_at, probing and probe_until, and when the ceiling is locked: locked, locked_at
+#    and locked_free_vram_mb (live free VRAM in MB when it was locked).
 #    "requeues" counts how often the runner requeued each job. A restart closes any open probe window.
 #    KIND: the key from "# runner-kind:", "# runner-role:" and the model, as since v5.6.2 (notes below). A gpu job without a kind tag
 #    that matches no known kind is "unknown". Unknown jobs run one at a time, as they did in v5.6.x, and never probe.
@@ -13,11 +15,11 @@
 #    another kind's count.
 #    ADMIT: a queued job of the active kind starts while fewer than num_workers jobs of that kind run.
 #    PROBE (+1): when num_workers jobs run and more of the kind wait, the runner raises num_workers by 1 and starts one more job if all
-#    of these hold: num_workers is below the ceiling; no probe window is open; next_probe_at has passed; nothing started or was killed
-#    for that kind in the last RUNNER_GPU_UTIL_WINDOW_S (20 s); the average GPU use over that window, from at least 4 samples, is below
-#    RUNNER_GPU_UTIL_FULL (85%); and no overload signal shows. The probe opens a RUNNER_PROBE_WINDOW_S (60 s) window and sets
-#    next_probe_at to now plus probe_backoff_s. A window that closes with no overload keeps the higher count and resets
-#    probe_backoff_s to its base.
+#    of these hold: the kind's ceiling is not locked; num_workers is below the ceiling; no probe window is open;
+#    RUNNER_PROBE_COOLDOWN_S (30 s) has passed since the kind's last probe; nothing started or was killed for that kind in the last
+#    RUNNER_GPU_UTIL_WINDOW_S (20 s); the average GPU use over that window, from at least 4 samples, is below RUNNER_GPU_UTIL_FULL
+#    (85%); and no overload signal shows. The probe opens a RUNNER_PROBE_WINDOW_S (60 s) window. A window that closes with no
+#    overload keeps the higher count.
 #    OVERLOAD SIGNALS: (a) VRAM spill: the gpu jobs' process trees hold more than RUNNER_SHARED_SPILL_MB (512) MB of shared GPU memory
 #    (the Windows counter GPU Process Memory\Shared Usage, read through PDH without a window) for RUNNER_SHARED_SPILL_S (16) s, or a
 #    model on the runner's Ollama (port 11434, GET /api/ps) newly shows size_vram below size; (b) RAM swap: system RAM at 96% or more
@@ -30,8 +32,13 @@
 #    ignores new signals so memory can settle; a signal that persists after that kills the next newest job. A job that crashed with an
 #    OOM counts as the removed worker: num_workers drops to the count still running, nothing else is killed, and the job is requeued.
 #    A job is requeued at most RUNNER_GPU_REQUEUE_MAX (3) times; after that it ends as failed. A requeued run sends no webhook.
-#    BACKOFF: a signal inside a probe window doubles probe_backoff_s, up to RUNNER_PROBE_MAX_S (1800 s). Every signal closes the probe
-#    window and sets next_probe_at to now plus probe_backoff_s. num_workers itself never halves.
+#    LOCK: every overload signal locks the kind's ceiling at the num_workers it leaves, whether or not a probe window was open, and
+#    closes the probe window. A locked kind never probes num_workers + 1; it keeps running up to num_workers jobs. It unlocks when
+#    live free VRAM (nvidia-smi) is at least RUNNER_UNLOCK_FREE_VRAM_JUMP_MB (2048) MB above locked_free_vram_mb, or when the kind has
+#    had no running or queued jobs for RUNNER_UNLOCK_IDLE_S (1800 s), or RUNNER_UNLOCK_AFTER_S (3600 s) after locked_at, even while
+#    a batch keeps running. Unlocking clears the lock fields. When free VRAM is unreadable
+#    at lock time, the lock records no free VRAM and only the idle rule unlocks it. The runner checks unlocks every
+#    RUNNER_UNLOCK_CHECK_S (10 s), also while no gpu job runs. num_workers itself never halves.
 #    FLOOR: with one job of the kind running the runner never kills. It writes "GPU OVERLOAD AT FLOOR" to runner.log and the job log
 #    and notifies ("overload_floor") at most once per RUNNER_FLOOR_WARN_S (600 s) per kind, for example when the Ollama model itself
 #    spilled or one worker swaps, and lets the job finish. A hard OOM exit still ends and is requeued as above.
@@ -152,7 +159,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v6.0.0"
+VER="v6.0.1"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -582,8 +589,11 @@ def _envf(name,default):
     try: return float(os.environ.get(name) or default)
     except Exception: return float(default)
 GPU_MAX_WORKERS=max(1,_gpu_cap() or int(_envf("RUNNER_GPU_MAX_WORKERS",8)))
-PROBE_BASE_S=_envf("RUNNER_PROBE_BASE_S",30)
-PROBE_MAX_S=_envf("RUNNER_PROBE_MAX_S",1800)
+PROBE_COOLDOWN_S=_envf("RUNNER_PROBE_COOLDOWN_S",30)
+UNLOCK_JUMP_MB=_envf("RUNNER_UNLOCK_FREE_VRAM_JUMP_MB",2048)
+UNLOCK_IDLE_S=_envf("RUNNER_UNLOCK_IDLE_S",1800)
+UNLOCK_CHECK_S=_envf("RUNNER_UNLOCK_CHECK_S",10)
+UNLOCK_AFTER_S=_envf("RUNNER_UNLOCK_AFTER_S",3600)
 PROBE_WINDOW_S=_envf("RUNNER_PROBE_WINDOW_S",60)
 UTIL_FULL=_envf("RUNNER_GPU_UTIL_FULL",85)
 UTIL_WINDOW_S=_envf("RUNNER_GPU_UTIL_WINDOW_S",20)
@@ -614,7 +624,9 @@ def load_wstate():
     if not isinstance(s.get("kinds"),dict): s["kinds"]={}
     if not isinstance(s.get("requeues"),dict): s["requeues"]={}
     for k in s["kinds"].values():
-        if isinstance(k,dict): k["probing"]=False; k["probe_until"]=0.0
+        if isinstance(k,dict):
+            k["probing"]=False; k["probe_until"]=0.0
+            for f in ("probe_backoff_s","next_probe_at"): k.pop(f,None)   # v6.0.0 backoff fields
     return s
 WS=load_wstate()
 def save_wstate():
@@ -772,7 +784,7 @@ def kstate(kind):
     with CTRL:
         k=WS["kinds"].get(kind); fresh=not isinstance(k,dict)
         if fresh: k={}; WS["kinds"][kind]=k
-        k.setdefault("num_workers",1); k.setdefault("probe_backoff_s",PROBE_BASE_S); k.setdefault("next_probe_at",0.0)
+        k.setdefault("num_workers",1); k.setdefault("last_probe_at",0.0); k.setdefault("locked",False)
         k.setdefault("probing",False); k.setdefault("probe_until",0.0)
         try: n=int(k["num_workers"])
         except Exception: n=1
@@ -799,8 +811,11 @@ def overload_now():
 def probe_ok(kind,k,n,now):
     """(True, note) when the active kind may probe num_workers + 1 now, else (False, why not)."""
     if k["num_workers"]>=kmax(kind): return False,("an unknown kind runs one job at a time" if kind=="unknown" else "at the ceiling of %d workers"%kmax(kind))
+    if k.get("locked"): return False,"ceiling locked at %d since %s%s"%(k["num_workers"],time.strftime("%H:%M:%S",time.localtime(float(k.get("locked_at") or 0))),
+        (" (free VRAM then %.0f MB; unlocks at %.0f MB more, or after %gs idle or %gs locked)"%(float(k["locked_free_vram_mb"]),UNLOCK_JUMP_MB,UNLOCK_IDLE_S,UNLOCK_AFTER_S)) if k.get("locked_free_vram_mb") is not None else (" (free VRAM was unreadable; unlocks after %gs idle or %gs locked)"%(UNLOCK_IDLE_S,UNLOCK_AFTER_S)))
     if k.get("probing"): return False,"probe window open for %.0fs more"%max(0.0,float(k.get("probe_until") or 0)-now)
-    if now<float(k.get("next_probe_at") or 0): return False,"next probe in %.0fs (probe backoff %gs)"%(float(k["next_probe_at"])-now,float(k["probe_backoff_s"]))
+    lp_=float(k.get("last_probe_at") or 0)
+    if lp_ and now-lp_<PROBE_COOLDOWN_S: return False,"next probe in %.0fs (fixed cooldown %gs)"%(PROBE_COOLDOWN_S-(now-lp_),PROBE_COOLDOWN_S)
     if now<SIG.get("settle_until",0.0): return False,"settling after an overload kill"
     ov=overload_now()
     if ov: return False,"overloaded: "+ov
@@ -810,15 +825,64 @@ def probe_ok(kind,k,n,now):
     if u>=UTIL_FULL: return False,"GPU use %.0f%% over %gs is full (>= %g%%)"%(u,UTIL_WINDOW_S,UTIL_FULL)
     return True,"GPU use %.0f%% over %gs"%(u,UTIL_WINDOW_S)
 def probe_tick(now=None):
-    """Close probe windows that ended with no overload: keep the higher count, reset the backoff."""
+    """Close probe windows that ended with no overload: keep the higher count."""
     now=time.time() if now is None else now; done=[]
     with CTRL:
         for kind,k in WS["kinds"].items():
             if isinstance(k,dict) and k.get("probing") and now>=float(k.get("probe_until") or 0):
-                k["probing"]=False; k["probe_until"]=0.0; k["probe_backoff_s"]=PROBE_BASE_S
-                k["next_probe_at"]=min(float(k.get("next_probe_at") or 0),now); done.append((kind,k["num_workers"]))
+                k["probing"]=False; k["probe_until"]=0.0; done.append((kind,k["num_workers"]))
         if done: save_wstate()
-    for kind,n in done: rlog("GPU PROBE OK kind=%s: no overload in the %gs window; num_workers stays %d, probe backoff back to %gs lane=gpu"%(kind,PROBE_WINDOW_S,n,PROBE_BASE_S))
+    for kind,n in done: rlog("GPU PROBE OK kind=%s: no overload in the %gs window; num_workers stays %d lane=gpu"%(kind,PROBE_WINDOW_S,n))
+LAST_UNLOCK_CHECK=[0.0]
+def queued_gpu_kinds():
+    """Kinds of the gpu-lane jobs waiting in the inbox."""
+    out=set()
+    try: names=[f for f in os.listdir(INBOX) if f.lower().endswith((".py",".ps1"))]
+    except Exception: return out
+    for f in names:
+        pth=os.path.join(INBOX,f)
+        try:
+            if header(pth)[1]!="gpu": continue
+            out.add(job_kind_cached(pth)[0])
+        except Exception: pass
+    return out
+def unlock_tick(now=None,force=False):
+    """v6.0.1: track idle time of locked kinds and unlock them on a free-VRAM jump, after UNLOCK_IDLE_S idle, or UNLOCK_AFTER_S after the lock. Never raises."""
+    now=time.time() if now is None else now
+    if not force and now-LAST_UNLOCK_CHECK[0]<UNLOCK_CHECK_S: return
+    LAST_UNLOCK_CHECK[0]=now
+    try:
+        with CTRL: locked=[kd for kd,k in WS["kinds"].items() if isinstance(k,dict) and k.get("locked")]
+        if not locked: return
+        busy=set(g["kind"] for _,g in gpu_running())|queued_gpu_kinds()
+        with STATE: busy|=set(g["kind"] for g in GJ.values())
+        smp=gpu_sample(); free=(smp or {}).get("free"); logs=[]
+        with CTRL:
+            changed=False
+            for kd in locked:
+                k=WS["kinds"].get(kd)
+                if not isinstance(k,dict) or not k.get("locked"): continue
+                if kd in busy: k.pop("idle_since",None)
+                elif k.get("idle_since") is None: k["idle_since"]=now; changed=True
+                why=None
+                base=k.get("locked_free_vram_mb")
+                if base is None and free is not None and k.get("locked_free_pending"):
+                    k["locked_free_vram_mb"]=float(free); k.pop("locked_free_pending",None); changed=True
+                elif base is not None and free is not None and float(free)>=float(base)+UNLOCK_JUMP_MB:
+                    why="free VRAM rose from %.0f to %.0f MB"%(float(base),float(free))
+                if why is None and k.get("idle_since") is not None and now-float(k["idle_since"])>=UNLOCK_IDLE_S:
+                    why="idle (no running or queued jobs) for %.0f min"%((now-float(k["idle_since"]))/60.0)
+                if why is None and UNLOCK_AFTER_S>0 and now-float(k.get("locked_at") or now)>=UNLOCK_AFTER_S:
+                    why="locked %.0f min ago (time limit %gs)"%((now-float(k.get("locked_at") or now))/60.0,UNLOCK_AFTER_S)
+                if why:
+                    for f in ("locked_at","locked_free_vram_mb","locked_free_pending","idle_since"): k.pop(f,None)
+                    k["locked"]=False; changed=True
+                    logs.append("GPU UNLOCK kind=%s: %s; num_workers %d may probe up again lane=gpu"%(kd,why,k["num_workers"]))
+            if changed: save_wstate()
+        for l in logs: rlog(l)
+    except Exception as e:
+        try: rlog("gpu unlock check failed: %s"%type(e).__name__)
+        except Exception: pass
 KINDCACHE={}  # job path -> ((mtime_ns, size), time, job_kind result), so a waiting job is not re-read every pass
 ACTIVE={"kind":None}   # the gpu kind admitted last; it stays active while its queued jobs wait
 def job_kind_cached(path):
@@ -847,7 +911,7 @@ def gpu_admit(name,src,lp,vram,goose,now=None):
     kind,ksrc,ol=job_kind_cached(src)
     info=(kind,ksrc,ol); tag="kind=%s(%s)"%(kind,ksrc)
     now=time.time() if now is None else now
-    probe_tick(now)
+    probe_tick(now); unlock_tick(now)
     with CTRL:
         act=active_kind()
         if act is not None and act!=kind: return False,"kind","%s: waiting; gpu kind %s is active (one gpu kind at a time)"%(tag,act),info
@@ -860,9 +924,9 @@ def gpu_admit(name,src,lp,vram,goose,now=None):
         else:
             ok,why=probe_ok(kind,k,n,now)
             if not ok: return False,"full","%s: %d of num_workers %d running; no probe: %s"%(tag,n,k["num_workers"],why),info
-            k["num_workers"]+=1; k["probing"]=True; k["probe_until"]=now+PROBE_WINDOW_S; k["next_probe_at"]=now+float(k["probe_backoff_s"])
+            k["num_workers"]+=1; k["probing"]=True; k["probe_until"]=now+PROBE_WINDOW_S; k["last_probe_at"]=now
             save_wstate()
-            cat="probe"; msg="%s: PROBE num_workers %d -> %d (%s); probe window %gs, next probe after %gs"%(tag,n,k["num_workers"],why,PROBE_WINDOW_S,float(k["probe_backoff_s"]))
+            cat="probe"; msg="%s: PROBE num_workers %d -> %d (%s); probe window %gs"%(tag,n,k["num_workers"],why,PROBE_WINDOW_S)
         ACTIVE["kind"]=kind
         if act is None:
             SIG["ol_base"]=set(x for x in ollama_spills() if " on :11434 " in x); SIG["ol_new"]=None; SIG["ol_t"]=0.0
@@ -889,15 +953,20 @@ def overload(status,msg,now=None,kind=None,gone=None):
         else: left=len(run)
         floor=(victim is None and not gone) or (gone and left==0)
         k["num_workers"]=max(1,min(old,left))
-        if was_probe: k["probe_backoff_s"]=min(float(k["probe_backoff_s"])*2.0,PROBE_MAX_S)
-        k["next_probe_at"]=now+float(k["probe_backoff_s"]); k["probing"]=False; k["probe_until"]=0.0
+        k["probing"]=False; k["probe_until"]=0.0
+        if not k.get("locked"):
+            smp=gpu_sample(); k["locked"]=True; k["locked_at"]=now; k.pop("idle_since",None)
+            k["locked_free_vram_mb"]=(float(smp["free"]) if smp else None)
+            if smp is None: k["locked_free_pending"]=True
+            else: k.pop("locked_free_pending",None)
+        lk=k.get("locked_free_vram_mb")
         if victim or gone:
             CHANGED[kind]=now; SIG["settle_until"]=now+SETTLE_S; SIG["swap_since"]=None; SIG["shared_since"]=None
         save_wstate()
-        new=k["num_workers"]; bo=float(k["probe_backoff_s"])
+        new=k["num_workers"]
         warn=floor and now-FLOORLOG.get(kind,-1e18)>=FLOOR_WARN_S
         if warn: FLOORLOG[kind]=now
-    note="%s; num_workers %d -> %d, next probe in %gs%s"%(msg,old,new,bo," (probe failed: backoff doubled)" if was_probe else "")
+    note="%s; num_workers %d -> %d; ceiling locked%s%s"%(msg,old,new,(" at %.0f MB free VRAM"%lk) if lk is not None else "", " (probe failed)" if was_probe else "")
     if victim:
         rlog("GPU OVERLOAD %s kind=%s: %s; killing the newest worker %s and requeueing it lane=gpu"%(status,kind,note,victim))
         job_log_line(victim,"RUNNER OVERLOAD (%s): %s; this job is the newest worker, so the runner kills it and requeues it"%(status,note))
@@ -1014,7 +1083,7 @@ def gpu_tick(now=None):
     now=time.time() if now is None else now
     with STATE: names=sorted(GJ.keys()); lanes=dict(RUN)
     if not names:
-        SIG.update(swap_since=None,shared_since=None,shared_mb=0.0,shared_per={},ol_new=None); probe_tick(now); return None
+        SIG.update(swap_since=None,shared_since=None,shared_mb=0.0,shared_per={},ol_new=None); probe_tick(now); unlock_tick(now); return None
     s=gpu_sample(); m=mem_status()
     if s:
         s=dict(s); s["t"]=now; GPU_SAMPLES.append(s)
@@ -1074,7 +1143,7 @@ def gpu_tick(now=None):
         if ev[0]!="oom":
             for k in names: flag(k,lanes.get(k,"gpu"),ev[0],ev[1])
         victim=overload(ev[0],ev[1],now)
-    probe_tick(now)
+    probe_tick(now); unlock_tick(now)
     return victim
 def gpu_monitor():
     while True:
@@ -1269,7 +1338,7 @@ def schedule():
         threading.Thread(target=run_job,args=(name,run,lane,to),daemon=False).start()
         WAITLOG.pop(name,None)
 threading.Thread(target=gpu_monitor,daemon=True).start()
-rlog("gpu lane %s: per-kind adaptive num_workers (start 1, ceiling %d, probe +1 when GPU use < %g%% over %gs and no overload, probe window %gs, backoff %gs doubling to %gs; overload = shared GPU memory > %g MB for %gs, RAM >= %g%% for %gs, a new Ollama spill on 11434, or CUDA OOM; kill newest and requeue, at most %d requeues per job); state %s (%d kinds)"%(VER,GPU_MAX_WORKERS,UTIL_FULL,UTIL_WINDOW_S,PROBE_WINDOW_S,PROBE_BASE_S,PROBE_MAX_S,SHARED_MB,SHARED_S,SWAP_LOAD,SWAP_S,REQUEUE_MAX,WSTATE,len(WS["kinds"])))
+rlog("gpu lane %s: per-kind adaptive num_workers (start 1, ceiling %d, probe +1 when GPU use < %g%% over %gs and no overload, probe window %gs, fixed probe cooldown %gs; overload locks the ceiling until free VRAM rises %g MB, the kind is idle %gs, or %gs after the lock; overload = shared GPU memory > %g MB for %gs, RAM >= %g%% for %gs, a new Ollama spill on 11434, or CUDA OOM; kill newest and requeue, at most %d requeues per job); state %s (%d kinds)"%(VER,GPU_MAX_WORKERS,UTIL_FULL,UTIL_WINDOW_S,PROBE_WINDOW_S,PROBE_COOLDOWN_S,UNLOCK_JUMP_MB,UNLOCK_IDLE_S,UNLOCK_AFTER_S,SHARED_MB,SHARED_S,SWAP_LOAD,SWAP_S,REQUEUE_MAX,WSTATE,len(WS["kinds"])))
 last_hb=0
 while True:
     try:

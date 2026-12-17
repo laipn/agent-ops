@@ -1,4 +1,4 @@
-"""Tests for runner v6.0.0: the per-kind adaptive num_workers loop of the gpu lane.
+"""Tests for runner v6.0.1: the per-kind adaptive num_workers loop of the gpu lane.
 
   python -m pytest runner/tests            # or: python runner/tests/test_gpu_v600.py
 
@@ -62,8 +62,10 @@ def teardown_module(module=None):
 # ---- defaults and the start ----
 def test_version_and_defaults():
     m = load()
-    assert m.VER == "v6.0.0"
-    assert (m.GPU_MAX_WORKERS, m.PROBE_BASE_S, m.PROBE_MAX_S, m.PROBE_WINDOW_S) == (8, 30.0, 1800.0, 60.0)
+    assert m.VER == "v6.0.1"
+    assert (m.GPU_MAX_WORKERS, m.PROBE_COOLDOWN_S, m.PROBE_WINDOW_S) == (8, 30.0, 60.0)
+    assert (m.UNLOCK_JUMP_MB, m.UNLOCK_IDLE_S, m.UNLOCK_AFTER_S) == (2048.0, 1800.0, 3600.0)
+    assert not hasattr(m, "PROBE_BASE_S") and not hasattr(m, "PROBE_MAX_S")
     assert (m.UTIL_FULL, m.UTIL_WINDOW_S, m.SHARED_MB, m.SHARED_S, m.SWAP_LOAD, m.SWAP_S) == (85.0, 20.0, 512.0, 16.0, 96.0, 16.0)
     assert (m.SETTLE_S, m.REQUEUE_MAX, m.FLOOR_WARN_S) == (20.0, 3, 600.0)
     for gone in ("kind_reserve", "blame_event", "check_suspect", "raise_reserve", "fade_bumps", "expire_kind", "p95", "outstanding", "STATS_MEM", "GPU_STARVE_S", "GPU_MARGIN_MB"):
@@ -111,7 +113,7 @@ def test_probe_when_gpu_not_full_and_clean():
     k = m.kstate(KIND)
     assert ok and cat == "probe", msg
     assert k["num_workers"] == 2 and k["probing"] and abs(k["probe_until"] - (now + 60)) < 1e-6
-    assert abs(k["next_probe_at"] - (now + 30)) < 1e-6
+    assert abs(k["last_probe_at"] - now) < 1e-6 and not k["locked"]
     assert "GPU PROBE b.py" in rlog_text(m)
 
 def test_no_probe_when_gpu_full():
@@ -143,27 +145,31 @@ def test_no_probe_when_spilling_or_swapping():
         ok, _, msg, _ = admit(m, "b.py", now)
         assert not ok and "overloaded" in msg, (setup, msg)
 
-def test_no_probe_before_next_probe_at_or_at_ceiling():
+def test_no_probe_during_fixed_cooldown_or_at_ceiling():
     m = load(); now = time.time()
     running(m, "a.py", t0=now - 100); idle_gpu(m, now)
-    m.kstate(KIND)["next_probe_at"] = now + 50
+    m.kstate(KIND)["last_probe_at"] = now - 10
     ok, _, msg, _ = admit(m, "b.py", now)
-    assert not ok and "next probe in" in msg
+    assert not ok and "fixed cooldown" in msg
+    idle_gpu(m, now + 25)
+    ok, cat, msg, _ = admit(m, "b.py", now + 25)
+    assert ok and cat == "probe", msg
     m = load({"RUNNER_GPU_MAX": "1"}); running(m, "a.py", t0=now - 100); idle_gpu(m, now)
     ok, _, msg, _ = admit(m, "b.py", now)
     assert not ok and "ceiling" in msg
 
-def test_clean_probe_window_keeps_count_and_resets_backoff():
+def test_clean_probe_window_keeps_count():
     m = load(); now = time.time()
-    k = m.kstate(KIND); k.update(probe_backoff_s=240.0)
+    k = m.kstate(KIND)
     running(m, "a.py", t0=now - 100); idle_gpu(m, now)
     ok, cat, _, _ = admit(m, "b.py", now)
     assert ok and cat == "probe"
     m.probe_tick(now + 30)
     assert k["probing"]
     m.probe_tick(now + 61)
-    assert k["probing"] is False and k["num_workers"] == 2 and k["probe_backoff_s"] == 30.0 and k["next_probe_at"] <= now + 61
+    assert k["probing"] is False and k["num_workers"] == 2 and not k["locked"]
     assert "GPU PROBE OK kind=" + KIND in rlog_text(m)
+    assert "probe_backoff_s" not in k and "next_probe_at" not in k
 
 # ---- overload: kill newest, lower to the clean count, backoff ----
 def test_overload_kills_newest_and_lowers_to_running_count():
@@ -172,7 +178,7 @@ def test_overload_kills_newest_and_lowers_to_running_count():
     for i, n in enumerate(("a.py", "b.py", "c.py")): running(m, n, t0=now - 100 + i)
     v = m.overload("swap", "system RAM at 97%", now)
     assert v == "c.py" and "c.py" in m.KILLREQ
-    assert k["num_workers"] == 2 and k["probe_backoff_s"] == 30.0 and abs(k["next_probe_at"] - (now + 30)) < 1e-6
+    assert k["num_workers"] == 2 and k["locked"] is True and k["locked_free_vram_mb"] == 20000.0 and abs(k["locked_at"] - now) < 1e-6
     assert m.overload("swap", "again", now + 5) is None          # settling
     v = m.overload("swap", "still", now + 21)
     assert v == "b.py" and k["num_workers"] == 1
@@ -180,24 +186,132 @@ def test_overload_kills_newest_and_lowers_to_running_count():
     assert "GPU OVERLOAD swap kind=" + KIND in rlog_text(m)
     assert not [n for n in m.notes if n[1] != "overload_floor"]
 
-def test_failed_probe_doubles_backoff_up_to_cap():
-    m = load(); now = time.time()
+def free_vram(m, mb):
+    m.gpu_sample = lambda: {"used": 24000.0 - mb, "free": float(mb), "total": 24000.0, "util": 40.0}
+
+def clear_inbox(m):
+    d = os.path.join(m.home, "jobs", "inbox")
+    for f in os.listdir(d): os.remove(os.path.join(d, f))
+
+def lock_by_failed_probe(m, t, free=3000.0):
+    """Probe 1 -> 2 at time t, then a spill during the window: back to 1 and locked."""
     k = m.kstate(KIND)
-    seen = []
-    for i in range(8):
-        t = now + i * 1000
-        m.SIG["settle_until"] = 0.0
-        running(m, "a.py", t0=t - 500)
-        with m.STATE: m.GJ.pop("p.py", None); m.KILLREQ.clear()
-        k.update(num_workers=1, probing=False, next_probe_at=0.0)
+    m.SIG["settle_until"] = 0.0
+    with m.STATE: m.GJ.clear(); m.RUN.clear(); m.KILLREQ.clear()
+    k.update(num_workers=1, probing=False, locked=False)
+    free_vram(m, free)
+    running(m, "a.py", t0=t - 500)
+    idle_gpu(m, t)
+    ok, cat, msg, _ = admit(m, "p.py", t)
+    assert ok and cat == "probe", msg
+    running(m, "p.py", t0=t)
+    assert m.overload("shared_spill", "spill", t + 10) == "p.py"
+    with m.STATE: m.GJ.pop("p.py", None); m.KILLREQ.clear()
+    return k
+
+def test_failed_probe_locks_the_ceiling():
+    m = load(); now = time.time()
+    k = lock_by_failed_probe(m, now)
+    assert k["num_workers"] == 1 and k["probing"] is False and k["locked"] is True
+    assert k["locked_free_vram_mb"] == 3000.0 and abs(k["locked_at"] - (now + 10)) < 1e-6
+    assert "ceiling locked" in rlog_text(m)
+
+def test_overload_without_probe_locks_too():
+    m = load(); now = time.time()
+    k = m.kstate(KIND); k["num_workers"] = 3
+    for i, n in enumerate(("a.py", "b.py", "c.py")): running(m, n, t0=now - 100 + i)
+    free_vram(m, 1500.0)
+    assert m.overload("swap", "system RAM at 97%", now) == "c.py"
+    assert k["locked"] is True and k["locked_free_vram_mb"] == 1500.0 and k["num_workers"] == 2
+
+def test_floor_overload_locks_too():
+    m = load(); now = time.time()
+    running(m, "solo.py", t0=now - 100)
+    m.overload("spill", "Ollama spilled", now)
+    assert m.kstate(KIND)["locked"] is True
+
+def test_locked_kind_never_probes_while_free_vram_has_not_jumped():
+    m = load(); now = time.time()
+    k = lock_by_failed_probe(m, now)
+    for dt in (100, 600, 1700, 3500):
+        t = now + dt
+        free_vram(m, 3000.0 + 1500.0)          # +1.5 GB: not enough
         idle_gpu(m, t)
-        ok, cat, _, _ = admit(m, "p.py", t)
-        assert ok and cat == "probe"
-        running(m, "p.py", t0=t)
-        assert m.overload("shared_spill", "spill", t + 10) == "p.py"
-        seen.append(k["probe_backoff_s"])
-        assert k["num_workers"] == 1 and k["probing"] is False and abs(k["next_probe_at"] - (t + 10 + k["probe_backoff_s"])) < 1e-6
-    assert seen == [60.0, 120.0, 240.0, 480.0, 960.0, 1800.0, 1800.0, 1800.0]
+        m.unlock_tick(t, force=True)
+        ok, _, msg, _ = admit(m, "q.py", t)
+        assert not ok and "ceiling locked" in msg, (dt, msg)
+        assert k["locked"] is True and k["num_workers"] == 1
+    # filling up to num_workers is still allowed while locked
+    with m.STATE: m.GJ.clear(); m.RUN.clear()
+    ok, cat, _, _ = admit(m, "r.py", now + 3600)
+    assert ok and cat == "fit"
+
+def test_unlock_when_free_vram_jumps_2gb():
+    m = load(); now = time.time()
+    k = lock_by_failed_probe(m, now, free=3000.0)
+    free_vram(m, 3000.0 + 2047.0)
+    m.unlock_tick(now + 60, force=True)
+    assert k["locked"] is True
+    free_vram(m, 3000.0 + 2048.0)
+    m.unlock_tick(now + 80, force=True)
+    assert k["locked"] is False and "locked_free_vram_mb" not in k and "locked_at" not in k
+    assert k["num_workers"] == 1
+    assert "GPU UNLOCK kind=" + KIND in rlog_text(m)
+    idle_gpu(m, now + 100)
+    ok, cat, msg, _ = admit(m, "q.py", now + 100)
+    assert ok and cat == "probe", msg
+
+def test_unlock_after_30min_idle():
+    m = load(); now = time.time()
+    k = lock_by_failed_probe(m, now)
+    with m.STATE: m.GJ.clear(); m.RUN.clear()
+    clear_inbox(m)
+    free_vram(m, 3000.0)
+    m.unlock_tick(now + 20, force=True)        # idle starts here
+    assert k["locked"] is True and abs(k["idle_since"] - (now + 20)) < 1e-6
+    m.unlock_tick(now + 20 + 1790, force=True)
+    assert k["locked"] is True
+    m.unlock_tick(now + 20 + 1801, force=True)
+    assert k["locked"] is False and "idle_since" not in k
+    assert "idle" in rlog_text(m)
+
+def test_idle_clock_restarts_when_the_kind_runs_again():
+    m = load(); now = time.time()
+    k = lock_by_failed_probe(m, now)
+    with m.STATE: m.GJ.clear(); m.RUN.clear()
+    clear_inbox(m)
+    m.unlock_tick(now + 20, force=True)
+    running(m, "a.py", t0=now + 100)
+    m.unlock_tick(now + 900, force=True)
+    assert "idle_since" not in k
+    with m.STATE: m.GJ.clear(); m.RUN.clear()
+    m.unlock_tick(now + 1000, force=True)
+    m.unlock_tick(now + 1000 + 1700, force=True)
+    assert k["locked"] is True                  # 1700 s idle since the restart, not 2680 s
+
+def test_unlock_1h_after_lock_even_while_batch_runs():
+    m = load(); now = time.time()
+    k = lock_by_failed_probe(m, now, free=3000.0)
+    free_vram(m, 3000.0)                        # no jump; a.py keeps running and jobs stay queued
+    m.unlock_tick(now + 10 + 3590, force=True)
+    assert k["locked"] is True
+    m.unlock_tick(now + 10 + 3601, force=True)
+    assert k["locked"] is False
+    assert "time limit" in rlog_text(m)
+    idle_gpu(m, now + 3700)
+    ok, cat, msg, _ = admit(m, "q.py", now + 3700)
+    assert ok and cat == "probe", msg
+
+def test_lock_survives_restart_and_v600_backoff_fields_are_dropped():
+    m = load(); now = time.time()
+    json.dump({"kinds": {KIND: {"num_workers": 2, "probe_backoff_s": 240.0, "next_probe_at": now + 99, "locked": True,
+                                "locked_at": now, "locked_free_vram_mb": 1000.0}}, "requeues": {}}, open(m.WSTATE, "w"))
+    os.environ["RUNNER_HOME"] = m.home
+    src = open(RUNNER, encoding="utf-8").read(); src = src[:src.index("\nthreading.Thread(target=gpu_monitor")]
+    m2 = type(sys)("jr_v601b"); m2.__file__ = RUNNER; exec(compile(src, RUNNER, "exec"), m2.__dict__)
+    k2 = m2.kstate(KIND)
+    assert k2["locked"] is True and k2["locked_free_vram_mb"] == 1000.0 and k2["num_workers"] == 2
+    assert "probe_backoff_s" not in k2 and "next_probe_at" not in k2
 
 def test_oom_crash_counts_as_the_removed_worker():
     m = load(); now = time.time()
@@ -205,7 +319,7 @@ def test_oom_crash_counts_as_the_removed_worker():
     running(m, "a.py", t0=now - 100); running(m, "b.py", t0=now - 90)   # c.py crashed and already left GJ
     v = m.overload("oom", "CUDA out of memory", now, kind=KIND, gone="c.py")
     assert v is None and not m.KILLREQ
-    assert k["num_workers"] == 2 and k["probe_backoff_s"] == 60.0 and k["probing"] is False
+    assert k["num_workers"] == 2 and k["locked"] is True and k["probing"] is False
 
 def test_floor_warns_once_and_never_kills():
     m = load(); now = time.time()
@@ -392,7 +506,7 @@ def test_e2e_one_kind_at_a_time_and_state_file():
     lines = txt.splitlines()
     starts = [re.search(r" start (\S+) \(timeout", l).group(1) for l in lines if re.search(r" start \S+ \(timeout", l)]
     assert starts == ["d1.py", "d2.py", "x1.py"], starts
-    assert "gpu kind other:dry is active" in txt and "gpu lane v6.0.0" in txt
+    assert "gpu kind other:dry is active" in txt and "gpu lane v6.0.1" in txt
     st = json.load(open(os.path.join(home, "gpu_workers.json")))
     assert st["kinds"]["other:dry"]["num_workers"] == 1 and st["kinds"]["other:alt"]["num_workers"] == 1
 
