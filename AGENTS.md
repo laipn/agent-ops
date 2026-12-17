@@ -64,7 +64,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics-card admission and model jobs
 
-The runner (`runner/job_runner.py`, v5.6.5) decides how many gpu-lane jobs run together from measured graphics memory.
+The runner (`runner/job_runner.py`, v5.6.6) decides how many gpu-lane jobs run together from measured graphics memory.
 
 The design builds on a simple manual check: compare graphics-memory use before and after starting an application, and the difference is what it needs. The runner does this check by itself. It records each job's peak rise over the card's level at the job's start, counts only clean runs in which nothing else started or stopped, and resets estimates that drift too high.
 
@@ -99,7 +99,6 @@ Since v5.6.3, a run of an unmeasured kind counts as clean when all of these hold
 
 - The job exits 0, and no out-of-memory, spill, or swap error occurs.
 - No other gpu-lane or resolve-lane job starts or finishes during the run. Jobs that were already running when it started and keep running do not spoil it.
-- No graphics-card (GPU) process outside the runner starts during the run. At the start of the run, the runner records the process ids (pids) that use the graphics card, from `nvidia-smi`, and checks them again every 2s. A new pid that does not belong to a runner job's process tree makes the run unclean, with the reason `outside GPU process <name>/<pid>` in the record. Without `nvidia-smi`, the runner skips this check and logs that.
 
 A kind is unmeasured until it has one clean run.
 

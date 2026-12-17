@@ -1,4 +1,8 @@
-# Hidden lane-based job runner v5.6.5.
+# Hidden lane-based job runner v5.6.6.
+# v5.6.6: NO OUTSIDE-GPU-PROCESS CHECK. The v5.6.3 check that marked an unmeasured run unclean when a new GPU process
+#    outside the runner appeared is removed. A model server such as Ollama starts its own GPU process (llama-server) outside the
+#    job process tree, so that check rejected clean load runs. An unmeasured run is clean when exit 0, no error, and no other
+#    gpu-lane or resolve-lane job started or finished during its run.
 # v5.6.5: SPILL WARNINGS (warning only: no kill, no blame, no reservation bump).
 #    ALREADY-SPILLED OLLAMA MODEL: when an Ollama job starts and a model on the runner's Ollama (port 11434) is already spilled to
 #    the CPU/RAM, the runner writes "WARNING (runner): Ollama model already spilled to CPU/RAM when job started: ..." to runner.log
@@ -22,10 +26,6 @@
 #    MEASURE: whole-card sampling, unchanged. An unmeasured job's measurement is the card's peak rise over the card level at its
 #    start. It counts as clean only if exit 0, no error, and no other gpu-lane or resolve-lane job started or finished during its run.
 #    Measured jobs keep the earlier rule: a clean run is solo (no other gpu-lane or resolve-lane job at any time during the run).
-#    OUTSIDE GPU PROCESSES: during an unmeasured run the monitor also watches for GPU work outside the runner. It snapshots the pids
-#    using the GPU (nvidia-smi --query-compute-apps, plus the C and G processes nvidia-smi lists) at the start and re-checks every
-#    sample. A new pid that is not in any runner job's process tree marks the run unclean ("outside GPU process <name/pid>"). Without
-#    nvidia-smi the pid check is skipped and logged.
 # --- v5.6.2 notes below ---
 # v5.6.2: LOAD JOBS AND WORKER JOBS.
 #    ROLE TAG: "# runner-role: load" or "# runner-role: worker" in a gpu-lane job's first 30 lines. The runner keys that job's stats and
@@ -50,8 +50,8 @@
 #    Ollama, so a job that started with the model already loaded recorded the model size on top of its own increase and its kind
 #    reserved that memory again at admission. ollama_loaded_at_start_mb stays in each record for information only. Records written
 #    before v5.6.1 keep their old vram_mb. The v4 lane note below no longer says gpu jobs run one at a time.
-#    Recommended practice for Ollama: a load job loads the model with a short keep-alive and stays running until it sees that no worker
-#    job uses the model, then unloads it and exits. Worker jobs use the loaded model
+#    Recommended practice for Ollama: a load job loads the model with a keep_alive window (for example 10m) and exits 0 right away;
+#    Ollama keeps the model loaded until that window passes with no request. Worker jobs use the loaded model
 #    and exit with code 75 without doing anything else when it is not loaded. See AGENTS.md, "Graphics-card admission and model jobs".
 # --- v5.6.0 notes below ---
 # v5.6.0 (per the streamer 2026-12-16 03:05): NO DEFAULT COUNT CAP ON GPU JOBS. The gpu lane no longer stops at 3 running jobs by
@@ -205,7 +205,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v5.6.5"
+VER="v5.6.6"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -1040,13 +1040,11 @@ def gj_start(name,info,running):
        "alone":(res is None or name in STATS_MEM.get("solo",[]))}
     g["measuring"]=res is None   # v5.6.3: an unmeasured job
     g["disturbed"]=False         # v5.6.3: another gpu/resolve job started or finished during its run
-    g["outside"]=None            # v5.6.3: reason when an outside GPU process appeared
     with STATE:
         for k in GJ:
             GJ[k]["solo"]=False
             if GJ[k].get("measuring"): GJ[k]["disturbed"]=True
         GJ[name]=g
-    if g["measuring"]: outside_check([],start=name)
     prespill_warn(name,g)
     return g
 def job_log_line(name,text):
@@ -1151,10 +1149,9 @@ def gj_end(name,lane,code,why,errs):
     d=max(0.0,(g["peak_used"] or 0)-g["base_used"]); r=max(0.0,(g["base_avail"] or 0)-(g["min_avail"] or 0)) if g["base_avail"] is not None else 0.0
     est=d   # v5.6.1: the job's own increase only; the loaded Ollama model is already counted as used
     use=bool(g["solo"] and code==0 and not why and not errs)
-    if g.get("measuring"): use=bool(code==0 and not why and not errs and not g.get("disturbed") and not g.get("outside"))   # v5.6.3
+    if g.get("measuring"): use=bool(code==0 and not why and not errs and not g.get("disturbed"))   # v5.6.3; v5.6.6: no outside-process condition
     rec={"t":time.strftime("%Y-%m-%d %H:%M:%S"),"job":name,"vram_mb":round(est),"vram_delta_mb":round(d),"ollama_loaded_at_start_mb":round(g["ol_loaded"]),"ram_mb":round(r),"base_used_mb":round(g["base_used"]),"peak_used_mb":round(g["peak_used"] or 0),"solo":g["solo"],"exit":str(code),"dur_s":round(time.time()-g["t0"],1),"use":use,"errors":sorted(errs)}
     if g.get("measuring"): rec["unmeasured_run"]=True; rec["disturbed"]=bool(g.get("disturbed"))
-    if g.get("outside"): rec["unclean_reason"]=g["outside"]
     with STATS_LOCK:
         k=STATS_MEM["kinds"].setdefault(g["kind"],{"runs":[]}); k.setdefault("runs",[]).append(rec); k["runs"]=k["runs"][-200:]
     save_stats()
@@ -1163,45 +1160,6 @@ def gj_end(name,lane,code,why,errs):
     check_suspect(g["kind"],name,os.path.join(LOGS,os.path.splitext(name)[0]+".log"))
     rlog("gpu measure %s kind=%s peak +%.2f GB VRAM (est %.2f GB), +%.2f GB RAM, solo=%s used=%s -> reserve now %s lane=%s"%(name,g["kind"],d/1024,est/1024,r/1024,g["solo"],use,("%.2f GB VRAM / %.2f GB RAM"%(res[0]/1024,res[1]/1024)) if res else "unmeasured",lane))
     return g
-# ---- v5.6.3 outside GPU processes ----
-OUTSIDE_LOGGED=[False]
-def gpu_pids():
-    """{pid: process name} of the processes using the GPU, or None when nvidia-smi is unavailable."""
-    fake=os.environ.get("RUNNER_FAKE_GPU_PIDS_FILE")
-    if fake is not None:
-        if not os.path.exists(fake): return None
-        out={}
-        for l in open(fake,encoding="utf-8").read().splitlines():
-            a=l.split(None,1)
-            if a and a[0].isdigit(): out[int(a[0])]=a[1].strip() if len(a)>1 else "?"
-        return out
-    p=smi_path()
-    if not p: return None
-    out={}
-    try:
-        r=subprocess.run([p,"--query-compute-apps=pid,process_name","--format=csv,noheader"],capture_output=True,text=True,timeout=20,creationflags=CNW,stdin=subprocess.DEVNULL)
-        if r.returncode!=0: return None
-        for l in r.stdout.splitlines():
-            a=[x.strip() for x in l.split(",",1)]
-            if a and a[0].isdigit(): out[int(a[0])]=os.path.basename(a[1]) if len(a)>1 else "?"
-        r=subprocess.run([p],capture_output=True,text=True,timeout=20,creationflags=CNW,stdin=subprocess.DEVNULL)
-        for l in r.stdout.splitlines():   # the process table of plain nvidia-smi, types C, G and C+G
-            mm=re.match(r"^\|\s*\d+\s+\S+\s+\S+\s+(\d+)\s+(C|G|C\+G)\s+(.+?)\s+(?:N/A|\d+MiB)\s*\|",l)
-            if mm: out.setdefault(int(mm.group(1)),os.path.basename(mm.group(3).strip()))
-    except Exception: return None
-    return out
-def runner_job_pids():
-    """Pids of every running runner job and of their child processes."""
-    try: parents=process_parents()
-    except Exception: parents={}
-    with STATE: roots=[p for p in RPID.values() if p]
-    kids={}
-    for c,pp in parents.items(): kids.setdefault(pp,[]).append(c)
-    seen=set(roots); todo=list(roots)
-    while todo:
-        for c in kids.get(todo.pop(),[]):
-            if c not in seen: seen.add(c); todo.append(c)
-    return seen
 def process_parents():
     """{pid: parent pid} for all processes."""
     out={}
@@ -1224,27 +1182,6 @@ def process_parents():
                 try: out[int(d)]=int(open("/proc/%s/stat"%d).read().rsplit(")",1)[1].split()[1])
                 except Exception: pass
     return out
-def outside_check(names,start=None):
-    """Snapshot (start=<job>) or re-check the GPU pids. A new pid outside every runner job's process tree marks unmeasured runs unclean."""
-    gp=gpu_pids()
-    if gp is None:
-        if not OUTSIDE_LOGGED[0]: OUTSIDE_LOGGED[0]=True; rlog("outside GPU process check skipped: nvidia-smi process list unavailable")
-        return
-    if start is not None:
-        GJ[start]["out_pids"]=set(gp); return
-    with STATE: meas=[(k,GJ[k]) for k in names if GJ.get(k) and GJ[k].get("measuring") and not GJ[k].get("outside")]
-    own=None
-    for k,g in meas:
-        if g.get("out_pids") is None: g["out_pids"]=set(gp); continue
-        new=[p for p in gp if p not in g["out_pids"]]
-        if not new: continue
-        if own is None: own=runner_job_pids()
-        bad=sorted(p for p in new if p not in own)
-        g["out_pids"]|=set(p for p in new if p in own)
-        if bad:
-            reason="outside GPU process %s"%", ".join("%s/%d"%(gp[p],p) for p in bad)
-            with STATE: g["outside"]=reason
-            rlog("gpu measure %s: run will not count, %s"%(k,reason))
 # ---- v5.6.4 measurement expiry ----
 MEASURE_MAX_AGE_S=float(os.environ.get("RUNNER_MEASURE_MAX_AGE_S") or 86400.0)
 def record_time(r):
@@ -1279,7 +1216,6 @@ def gpu_monitor():
                     if s and g["peak_used"] is not None: g["peak_used"]=max(g["peak_used"],s["used"])
                     if m and g["min_avail"] is not None: g["min_avail"]=min(g["min_avail"],m["avail"])
                     if m: g["hiload"]=(g["hiload"]+1) if m["load"]>=96 else 0
-            outside_check(names)
             shared_spill_check(names,lanes)
             for k in names:
                 g=GJ.get(k)

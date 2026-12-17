@@ -33,7 +33,7 @@ def main():
                            "RUNNER_GOOSE_PS_URL": "http://127.0.0.1:9/api/ps", "RUNNER_NOTIFY_URL": "http://127.0.0.1:9/",
                            "RUNNER_BUILD_PATH": os.path.join(home, "none.md")})
         m = load_module(home)
-        check("version is v5.6.5", m.VER == "v5.6.5", m.VER)
+        check("version is v5.6.6", m.VER == "v5.6.6", m.VER)
         check("defaults 512 MB and 16 s", (m.SHARED_MB, m.SHARED_S) == (512.0, 16.0))
         m.gpu_sample = lambda: {"used": 1000.0, "free": 23000.0, "total": 24000.0, "util": 0.0}
         notes = []

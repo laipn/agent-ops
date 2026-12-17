@@ -98,32 +98,6 @@ def part1():
         ru = end("u4.py")
         check("a resolve job ending during an unmeasured run makes it unclean", ru["use"] is False)
 
-        # outside GPU processes during an unmeasured run
-        pf = os.path.join(home, "gpupids.txt")
-        os.environ["RUNNER_FAKE_GPU_PIDS_FILE"] = pf
-        write(pf, "100 desktop.exe\n")
-        start("u5.py", "fresh:o5", {})
-        m.outside_check(["u5.py"])
-        ru = end("u5.py")
-        check("unchanged GPU pids: unmeasured run stays clean", ru["use"] is True, str(ru.get("unclean_reason")))
-        start("u6.py", "fresh:o6", {})
-        write(pf, "100 desktop.exe\n4242 game.exe\n")
-        m.outside_check(["u6.py"])
-        ru = end("u6.py")
-        check("new outside GPU process makes the unmeasured run unclean", ru["use"] is False and ru.get("unclean_reason") == "outside GPU process game.exe/4242", str(ru.get("unclean_reason")))
-        write(pf, "100 desktop.exe\n")
-        start("u7.py", "fresh:o7", {})
-        m.RPID["u7.py"] = os.getpid()
-        write(pf, "100 desktop.exe\n%d python.exe\n" % os.getpid())
-        m.outside_check(["u7.py"])
-        ru = end("u7.py"); m.RPID.pop("u7.py", None)
-        check("a new GPU pid of a runner job's own process keeps the run clean", ru["use"] is True, str(ru.get("unclean_reason")))
-        os.remove(pf)
-        start("u8.py", "fresh:o8", {})
-        m.outside_check(["u8.py"])
-        ru = end("u8.py")
-        check("without nvidia-smi the pid check is skipped", ru["use"] is True)
-        del os.environ["RUNNER_FAKE_GPU_PIDS_FILE"]
 
         def runs_at(mb, age_s=0):
             ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - age_s))

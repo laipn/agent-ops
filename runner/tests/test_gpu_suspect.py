@@ -11,7 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RUNNER = os.path.join(os.path.dirname(HERE), "job_runner.py")
 
 def solo(job, mb):
-    return {"t": "2026-12-16 00:00:00", "job": job, "vram_mb": mb, "ram_mb": 50, "solo": True, "exit": "0", "use": True, "errors": []}
+    return {"t": time.strftime("%Y-%m-%d %H:%M:%S"), "job": job, "vram_mb": mb, "ram_mb": 50, "solo": True, "exit": "0", "use": True, "errors": []}
 
 def start(kinds):
     home = tempfile.mkdtemp(prefix="gpu_suspect_test_")
