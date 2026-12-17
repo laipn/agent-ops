@@ -50,7 +50,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Cloud agent git lands
 
-- When cloud or coordinator work is ready, commit and push it without waiting for an explicit “commit/push” ask. Infer that intent from finished work and from the PR / Commit and Push / Changes chrome near the prompt (per Lai, 2026-12-15).
+- When cloud or coordinator work is ready, commit and push it without waiting for an explicit “commit/push” ask, and without asking first. Infer that intent from finished work and from the PR / Commit and Push / Changes chrome near the prompt. Lai undoes a land they do not want (per Lai, 2026-12-15, 2026-12-17).
 - Open or update pull requests without waiting. Batch related lands into fewer PRs when that saves usage.
 - After video-editing `main` moves (merge or FF), keep the PC's installed stream-build skill on that tip: sync `%USERPROFILE%\.selects\skills\stream-build` (and `.installed-sha`) to `origin/main` with a maintenance job. Do not leave the install on an old SHA while new BUILD rules are treated as live (per Lai, 2026-12-16). Cloud PR merges that skip the push job's install sync still need this pull.
 - Policy.
