@@ -1,12 +1,17 @@
-# Hidden lane-based job runner v5.6.4.
-# v5.6.4: STALE-ESTIMATE RESET AND EXPIRY (replaces the whole-card overestimate ratio reset).
-#    BLOCKED RESET: when a queued gpu-lane job is blocked by the VRAM reservation check and GPU compute use stays below
-#    RUNNER_STALE_UTIL_PCT (50) for RUNNER_STALE_BLOCKED_S (60) seconds, the kinds of the running gpu jobs and of the blocked
-#    queued jobs get a reset marker ("reset_after"), so earlier samples stop counting and the kinds are measured again. A kind
-#    force-reset within the last RUNNER_FORCE_RESET_COOLDOWN_S (3600) seconds is skipped, so a genuinely large job does not loop.
-#    Logged as "STALE RESET: gpu util <u>% < <50>% while queued job blocked on VRAM for <60>s, kinds reset: ...".
+# Hidden lane-based job runner v5.6.5.
+# v5.6.5: SPILL WARNINGS (warning only: no kill, no blame, no reservation bump).
+#    ALREADY-SPILLED OLLAMA MODEL: when an Ollama job starts and a model on the runner's Ollama (port 11434) is already spilled to
+#    the CPU/RAM, the runner writes "WARNING (runner): Ollama model already spilled to CPU/RAM when job started: ..." to runner.log
+#    and the job log, and notifies ("spill_warn"), once per job. A spill on the other Ollama (port 11435) does not warn.
+#    SHARED GPU MEMORY: on Windows the monitor samples the "GPU Process Memory\Shared Usage" counter for each running gpu-lane
+#    job's process tree, without a window (PDH through ctypes). If the tree holds more than RUNNER_SHARED_SPILL_MB (512) MB of shared
+#    GPU memory for RUNNER_SHARED_SPILL_S (16) seconds, the runner writes "WARNING (runner): GPU job spilling to shared memory
+#    (DRAM+CPU): <X> MB shared GPU memory for <16>s" to runner.log and the job log, and notifies ("shared_spill"), once per job.
+#    0 disables the check. Without the counter, or off Windows, the check is skipped.
+# v5.6.4: MEASUREMENT EXPIRY (replaces the whole-card overestimate ratio reset).
 #    EXPIRY: a kind whose newest clean sample (after its reset marker) is older than RUNNER_MEASURE_MAX_AGE_S (86400, 24 h) is
 #    treated as unmeasured; 0 disables the expiry.
+# v5.6.5: the v5.6.4 blocked-on-VRAM reset is removed; only the 24 h measurement expiry remains.
 # Design: expands the simple manual check of graphics memory before and after starting an application, where the difference is what it needs.
 #    The runner automates that check. It records each job's peak rise over the card's level at the job's start, counts only clean runs
 #    in which nothing else started or stopped, and resets estimates that drift too high.
@@ -200,7 +205,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v5.6.4"
+VER="v5.6.5"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -1042,7 +1047,98 @@ def gj_start(name,info,running):
             if GJ[k].get("measuring"): GJ[k]["disturbed"]=True
         GJ[name]=g
     if g["measuring"]: outside_check([],start=name)
+    prespill_warn(name,g)
     return g
+def job_log_line(name,text):
+    try:
+        with open(os.path.join(LOGS,os.path.splitext(name)[0]+".log"),"a",encoding="utf-8") as lf:
+            lf.write(time.strftime("%H:%M:%S ")+text+"\n")
+    except Exception: pass
+def prespill_warn(name,g):
+    """v5.6.5: warn once when an Ollama job starts while a model on port 11434 is already spilled. Never raises, never bumps."""
+    try:
+        if not g.get("ollama"): return
+        pre=sorted(x for x in (g.get("prespill") or ()) if " on :11434 " in x)
+        if not pre: return
+        msg="Ollama model already spilled to CPU/RAM when job started: %s"%"; ".join(pre)
+        rlog("WARNING (runner): %s: %s lane=gpu"%(name,msg))
+        job_log_line(name,"WARNING (runner): "+msg)
+        notify_now(name,"gpu","spill_warn",msg)
+    except Exception: pass
+# ---- v5.6.5 shared GPU memory spill warning ----
+SHARED_MB=float(os.environ.get("RUNNER_SHARED_SPILL_MB") or 512.0)
+SHARED_S=float(os.environ.get("RUNNER_SHARED_SPILL_S") or 16.0)
+SHARED_LOGGED=[False]
+def shared_gpu_by_pid():
+    """{pid: shared GPU memory MB} from the Windows counter GPU Process Memory\\Shared Usage; None when unavailable."""
+    fake=os.environ.get("RUNNER_FAKE_SHARED_FILE")
+    if fake:
+        try: return dict((int(k),float(v)) for k,v in json.load(open(fake)).items())
+        except Exception: return None
+    if not IS_NT: return None
+    try:
+        from ctypes import wintypes
+        pdh=ctypes.windll.pdh
+        class PDH_FMT_COUNTERVALUE(ctypes.Structure):
+            _fields_=[("CStatus",wintypes.DWORD),("largeValue",ctypes.c_longlong)]
+        class ITEM(ctypes.Structure):
+            _fields_=[("szName",wintypes.LPWSTR),("FmtValue",PDH_FMT_COUNTERVALUE)]
+        q=ctypes.c_void_p(); c=ctypes.c_void_p()
+        if pdh.PdhOpenQueryW(None,0,ctypes.byref(q))!=0: return None
+        try:
+            if pdh.PdhAddEnglishCounterW(q,r"\GPU Process Memory(*)\Shared Usage",0,ctypes.byref(c))!=0: return None
+            if pdh.PdhCollectQueryData(q)!=0: return None
+            size=wintypes.DWORD(0); count=wintypes.DWORD(0)
+            pdh.PdhGetFormattedCounterArrayW(c,0x00000400,ctypes.byref(size),ctypes.byref(count),None)
+            if size.value==0: return {}
+            buf=ctypes.create_string_buffer(size.value)
+            if pdh.PdhGetFormattedCounterArrayW(c,0x00000400,ctypes.byref(size),ctypes.byref(count),buf)!=0: return None
+            items=ctypes.cast(buf,ctypes.POINTER(ITEM))
+            out={}
+            for i in range(count.value):
+                mm=re.match(r"pid_(\d+)_",items[i].szName or "")
+                if mm and items[i].FmtValue.CStatus in (0,1):
+                    pid=int(mm.group(1)); out[pid]=out.get(pid,0.0)+items[i].FmtValue.largeValue/1048576.0
+            return out
+        finally:
+            pdh.PdhCloseQuery(q)
+    except Exception:
+        return None
+def job_tree(name,parents):
+    with STATE: root=RPID.get(name)
+    if not root: return set()
+    kids={}
+    for ch,pp in parents.items(): kids.setdefault(pp,[]).append(ch)
+    seen={root}; todo=[root]
+    while todo:
+        for ch in kids.get(todo.pop(),[]):
+            if ch not in seen: seen.add(ch); todo.append(ch)
+    return seen
+def shared_spill_check(names,lanes,now=None):
+    """v5.6.5: warn once per gpu-lane job whose process tree holds > SHARED_MB of shared GPU memory for SHARED_S seconds."""
+    if SHARED_MB<=0: return
+    todo=[k for k in names if lanes.get(k,"gpu")=="gpu" and GJ.get(k) and not GJ[k].get("shared_warned")]
+    if not todo: return
+    now=time.time() if now is None else now
+    sh=shared_gpu_by_pid()
+    if sh is None:
+        if not SHARED_LOGGED[0]: SHARED_LOGGED[0]=True; rlog("shared GPU memory check skipped: counter unavailable")
+        return
+    try: parents=process_parents()
+    except Exception: parents={}
+    for k in todo:
+        g=GJ.get(k)
+        if not g: continue
+        mb=sum(v for p,v in sh.items() if p in job_tree(k,parents))
+        if mb<=SHARED_MB:
+            g["shared_since"]=None; continue
+        if g.get("shared_since") is None: g["shared_since"]=now; continue
+        if now-g["shared_since"]<SHARED_S: continue
+        g["shared_warned"]=True
+        msg="GPU job spilling to shared memory (DRAM+CPU): %.0f MB shared GPU memory for %.0fs"%(mb,SHARED_S)
+        rlog("WARNING (runner): %s: %s lane=gpu"%(k,msg))
+        job_log_line(k,"WARNING (runner): "+msg)
+        notify_now(k,"gpu","shared_spill",msg)
 def gpu_job_ended(name,lane):
     """v5.6.3: a gpu-lane or resolve-lane job ended; running unmeasured jobs no longer count as clean."""
     if lane not in ("gpu","resolve"): return
@@ -1149,13 +1245,8 @@ def outside_check(names,start=None):
             reason="outside GPU process %s"%", ".join("%s/%d"%(gp[p],p) for p in bad)
             with STATE: g["outside"]=reason
             rlog("gpu measure %s: run will not count, %s"%(k,reason))
-# ---- v5.6.4 stale-estimate reset and expiry ----
-STALE_UTIL=float(os.environ.get("RUNNER_STALE_UTIL_PCT") or 50.0)
-STALE_S=float(os.environ.get("RUNNER_STALE_BLOCKED_S") or 60.0)
-FORCE_COOLDOWN_S=float(os.environ.get("RUNNER_FORCE_RESET_COOLDOWN_S") or 3600.0)
+# ---- v5.6.4 measurement expiry ----
 MEASURE_MAX_AGE_S=float(os.environ.get("RUNNER_MEASURE_MAX_AGE_S") or 86400.0)
-STALE_SINCE=[None]
-VRAM_BLOCKED={}   # queued gpu job -> kind, for jobs the last schedule pass blocked on the VRAM reservation check
 def record_time(r):
     try: return time.mktime(time.strptime(str(r.get("t")),"%Y-%m-%d %H:%M:%S"))
     except Exception: return None
@@ -1171,40 +1262,6 @@ def expire_kind(kind):
             k["reset_after"]=len(k.get("runs",[])); k["expired_t"]=time.strftime("%Y-%m-%d %H:%M:%S"); changed=True
     if changed:
         save_stats(); rlog("gpu measure expiry %s: newest clean sample older than %.0f h, kind is unmeasured again"%(kind,MEASURE_MAX_AGE_S/3600))
-def reset_kind(kind,why):
-    k=STATS_MEM["kinds"].setdefault(kind,{"runs":[]})
-    k["reset_after"]=len(k.get("runs",[])); k["reset_t"]=time.strftime("%Y-%m-%d %H:%M:%S")
-    if why=="force": k["last_force_reset"]=time.time()
-def in_cooldown(kind,now):
-    k=STATS_MEM["kinds"].get(kind) or {}
-    lf=k.get("last_force_reset")
-    return lf is not None and now-float(lf)<FORCE_COOLDOWN_S
-def stale_check(s,now=None):
-    """v5.6.4: reset stale kinds when a queued gpu job is blocked on VRAM while GPU use stays low for STALE_S."""
-    now=time.time() if now is None else now
-    blocked=dict(VRAM_BLOCKED)
-    util=s.get("util") if s else None
-    if not blocked or util is None or util>=STALE_UTIL:
-        STALE_SINCE[0]=None; return
-    with STATE: running_kinds=[g["kind"] for g in GJ.values() if g]
-    cands=[k for k in running_kinds+list(blocked.values()) if k and k!="unknown"]
-    eligible=sorted(set(k for k in cands if not in_cooldown(k,now)))
-    if not eligible:
-        STALE_SINCE[0]=None; return
-    if STALE_SINCE[0] is None: STALE_SINCE[0]=now; return
-    if now-STALE_SINCE[0]<STALE_S: return
-    STALE_SINCE[0]=None
-    with STATS_LOCK:
-        for kind in eligible: reset_kind(kind,"force")
-    save_stats()
-    started=[]
-    with STATE:
-        for n,g in GJ.items():
-            if g and g["kind"] in eligible and not g.get("measuring"):
-                g["measuring"]=True; g["alone"]=True; g["disturbed"]=False; g["outside"]=None
-                started.append(n)
-    for n in started: outside_check([],start=n)
-    rlog("STALE RESET: gpu util %.0f%% < %.0f%% while queued job blocked on VRAM for %.0fs, kinds reset: %s"%(util,STALE_UTIL,STALE_S,", ".join(eligible)))
 def gpu_monitor():
     last_spill=0.0
     while True:
@@ -1223,7 +1280,7 @@ def gpu_monitor():
                     if m and g["min_avail"] is not None: g["min_avail"]=min(g["min_avail"],m["avail"])
                     if m: g["hiload"]=(g["hiload"]+1) if m["load"]>=96 else 0
             outside_check(names)
-            stale_check(s)
+            shared_spill_check(names,lanes)
             for k in names:
                 g=GJ.get(k)
                 if g and g["hiload"]>=8: flag(k,lanes.get(k,"gpu"),"swap","system RAM at %.0f%% for 16 s+ while it runs (runaway paging); Windows is swapping"%(m["load"] if m else -1))
@@ -1369,7 +1426,6 @@ def schedule():
     now=time.time()
     jobs=sorted([f for f in os.listdir(INBOX) if f.lower().endswith((".py",".ps1")) and now-os.path.getmtime(os.path.join(INBOX,f))>2],key=lambda f:os.path.getmtime(os.path.join(INBOX,f)))
     ahead=0; gpu_blocked=False
-    VRAM_BLOCKED.clear()
     for name in jobs:
         src=os.path.join(INBOX,name); run=os.path.join(RUNNING,name); base=os.path.splitext(name)[0]; lp=os.path.join(LOGS,base+".log")
         if not os.path.exists(src): continue
@@ -1439,7 +1495,6 @@ def schedule():
                 if gpu_blocked: ahead+=1; continue
                 ok,cat,msg,ginfo=gpu_admit(name,src,lp,vram,goose,running)
                 if not ok:
-                    if cat=="vram": VRAM_BLOCKED[name]=ginfo[0]
                     ahead+=1; w0=GWAIT.setdefault(name,now)
                     if name in STATS_MEM.get("solo",[]) or now-w0>=GPU_STARVE_S:
                         gpu_blocked=True

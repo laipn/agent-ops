@@ -125,69 +125,9 @@ def part1():
         check("without nvidia-smi the pid check is skipped", ru["use"] is True)
         del os.environ["RUNNER_FAKE_GPU_PIDS_FILE"]
 
-        # stale-estimate reset (v5.6.4)
         def runs_at(mb, age_s=0):
             ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - age_s))
             return [{"t": ts, "job": "seed", "vram_mb": mb, "vram_delta_mb": mb, "ram_mb": 100, "solo": True, "exit": "0", "use": True, "errors": []} for _ in range(3)]
-        def fresh():
-            for k in list(m.STATS_MEM["kinds"]):
-                if k.startswith(("measured:", "blocked:")): m.STATS_MEM["kinds"].pop(k)
-            m.STATS_MEM["kinds"]["measured:a"] = {"runs": runs_at(5000)}
-            m.STATS_MEM["kinds"]["blocked:q"] = {"runs": runs_at(5000)}
-            m.STALE_SINCE[0] = None
-            m.VRAM_BLOCKED.clear(); m.VRAM_BLOCKED["q.py"] = "blocked:q"
-        low = {"used": 4000.0, "util": 10.0}; high = {"used": 4000.0, "util": 80.0}
-        check("defaults: util 50, 60s, cooldown 1h, expiry 24h", (m.STALE_UTIL, m.STALE_S, m.FORCE_COOLDOWN_S, m.MEASURE_MAX_AGE_S) == (50.0, 60.0, 3600.0, 86400.0))
-        fresh()
-        start("a.py", "measured:a", {})
-        for t in (0, 20, 40, 58): m.stale_check(low, now=t)
-        check("short dip below 60s does not reset", "reset_after" not in m.STATS_MEM["kinds"]["measured:a"])
-        m.stale_check(high, now=59)                      # util back at 50% or more: timer restarts
-        for t in (61, 100, 118): m.stale_check(low, now=t)
-        check("timer restarts when GPU util is 50% or more", "reset_after" not in m.STATS_MEM["kinds"]["measured:a"])
-        m.VRAM_BLOCKED.clear()
-        m.stale_check(low, now=119)                      # nothing blocked on VRAM: timer restarts
-        m.VRAM_BLOCKED["q.py"] = "blocked:q"
-        for t in (121, 150, 180): m.stale_check(low, now=t)
-        check("timer restarts when nothing is blocked on VRAM", "reset_after" not in m.STATS_MEM["kinds"]["measured:a"])
-        m.stale_check(low, now=181)
-        ka = m.STATS_MEM["kinds"]["measured:a"]; kq = m.STATS_MEM["kinds"]["blocked:q"]
-        check("blocked on VRAM + low util for 60s resets running and blocked kinds", ka.get("reset_after") == 3 and kq.get("reset_after") == 3, str((ka.get("reset_after"), kq.get("reset_after"))))
-        check("records are kept behind the reset marker", len(ka["runs"]) == 3 and len(kq["runs"]) == 3)
-        check("reset kinds are unmeasured again", m.kind_reserve("measured:a") is None and m.kind_reserve("blocked:q") is None)
-        check("force reset time recorded", "last_force_reset" in ka and "last_force_reset" in kq)
-        check("running jobs of reset kinds become unmeasured runs", m.GJ["a.py"].get("measuring") is True and m.GJ["a.py"].get("alone") is True)
-        log = open(os.path.join(home, "jobs", "runner.log"), encoding="utf-8", errors="replace").read()
-        check("reset is logged", "STALE RESET: gpu util 10% < 50% while queued job blocked on VRAM for 60s, kinds reset: blocked:q, measured:a" in log)
-        end("a.py")
-        ka = m.STATS_MEM["kinds"]["measured:a"]
-        check("new record after the marker counts again", len(ka["runs"]) == 4 and m.kind_reserve("measured:a") is not None, str(m.kind_reserve("measured:a")))
-
-        # cooldown: a kind force-reset within the last hour is skipped; a freshly measured kind resets right away
-        fresh()
-        now = time.time()
-        m.STATS_MEM["kinds"]["measured:a"]["last_force_reset"] = now - 600
-        start("a.py", "measured:a", {})
-        for t in (0, 30, 60, 61): m.stale_check(low, now=t)
-        check("cooldown skips a kind force-reset in the last hour", "reset_after" not in m.STATS_MEM["kinds"]["measured:a"])
-        check("blocked kind outside cooldown still resets", m.STATS_MEM["kinds"]["blocked:q"].get("reset_after") == 3)
-        end("a.py")
-        fresh()
-        m.STATS_MEM["kinds"]["measured:a"]["last_force_reset"] = time.time() - 3700
-        m.STATS_MEM["kinds"]["blocked:q"]["last_force_reset"] = time.time() - 3700
-        start("a.py", "measured:a", {})
-        T = time.time()
-        for t in (T, T + 61): m.stale_check(low, now=t)
-        check("after the 1h cooldown a kind can be force-reset again", m.STATS_MEM["kinds"]["measured:a"].get("reset_after") == 3)
-        end("a.py")
-        fresh()
-        m.STATS_MEM["kinds"]["measured:a"]["last_force_reset"] = time.time() - 10
-        m.STATS_MEM["kinds"]["blocked:q"]["last_force_reset"] = time.time() - 10
-        start("a.py", "measured:a", {})
-        for t in (0, 61, 200): m.stale_check(low, now=t)
-        check("no eligible kinds: nothing resets", "reset_after" not in m.STATS_MEM["kinds"]["measured:a"] and m.STALE_SINCE[0] is None)
-        end("a.py")
-        m.VRAM_BLOCKED.clear()
 
         # 24h expiry
         m.STATS_MEM["kinds"]["measured:old"] = {"runs": runs_at(3000, 25 * 3600)}
@@ -225,38 +165,6 @@ def part1():
         check("OOM-requeued job still runs alone", not ok, "%s %s" % (ok, cat))
         end("a.py")
 
-        # the scheduler records only jobs blocked by the VRAM reservation check
-        for d in ("inbox", "running", "done", "logs"): os.makedirs(os.path.join(m.ROOT, d), exist_ok=True)
-        class NoThread:
-            def __init__(self, *a, **k): pass
-            def start(self): pass
-        real_thread = m.threading.Thread; m.threading.Thread = NoThread
-        util = {"v": 0.0}
-        base_sample = m.gpu_sample
-        m.gpu_sample = lambda: dict(base_sample(), util=util["v"])
-        def queued(name, kind):
-            p = os.path.join(m.INBOX, name); write(p, "# runner-lane: gpu\n# runner-kind: %s\n# runner-vram: 4\n" % kind)
-            ts = time.time() - 30; os.utime(p, (ts, ts))
-        def clear_queue():
-            for f in os.listdir(m.INBOX): os.remove(os.path.join(m.INBOX, f))
-            with m.STATE: m.RUN.clear()
-        def block_case(running_job, kind, utilv, used):
-            clear_queue(); util["v"] = utilv; card["used"] = used
-            with m.STATE: m.RUN[running_job] = "gpu"
-            queued("q.py", kind); m.schedule()
-            return dict(m.VRAM_BLOCKED)
-        m.STATS_MEM["kinds"]["measured:big"] = {"runs": runs_at(15000)}
-        vb = block_case("run.py", "measured:big", 0.0, 18000.0)
-        check("scheduler: job blocked by the VRAM reservation check is recorded", vb == {"q.py": "measured:big"}, str(vb))
-        vb = block_case("run.py", "measured:a", 97.0, 1000.0)
-        check("scheduler: job blocked by the busy gate is not recorded as blocked on VRAM", vb == {}, str(vb))
-        clear_queue()
-        with m.STATE: m.RUN["u.py"] = "gpu"; m.GJ["u.py"] = {"kind": "fresh:u", "measuring": True, "alone": True}
-        util["v"] = 0.0; card["used"] = 1000.0
-        queued("q.py", "measured:a"); m.schedule()
-        check("scheduler: job blocked by an unmeasured running job is not recorded", dict(m.VRAM_BLOCKED) == {}, str(dict(m.VRAM_BLOCKED)))
-        m.GJ.pop("u.py", None); clear_queue()
-        m.threading.Thread = real_thread
     finally:
         shutil.rmtree(home, ignore_errors=True)
 

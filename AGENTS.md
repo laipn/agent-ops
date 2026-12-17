@@ -64,7 +64,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics-card admission and model jobs
 
-The runner (`runner/job_runner.py`, v5.6.4) decides how many gpu-lane jobs run together from measured graphics memory.
+The runner (`runner/job_runner.py`, v5.6.5) decides how many gpu-lane jobs run together from measured graphics memory.
 
 The design builds on a simple manual check: compare graphics-memory use before and after starting an application, and the difference is what it needs. The runner does this check by itself. It records each job's peak rise over the card's level at the job's start, counts only clean runs in which nothing else started or stopped, and resets estimates that drift too high.
 
@@ -81,7 +81,7 @@ A gpu-lane job's kind comes from `# runner-kind: <kind>` in its first 30 lines. 
 
 Since v5.6.2, a job with `# runner-role: load` or `# runner-role: worker` in its first 30 lines is keyed as `<kind>:<role>`, so a load job and a worker job that share a kind tag keep separate measurements.
 
-Since v5.6.2, the kind key also includes the model, as `<kind tag>[:<role>]@<model12>`:
+Since v5.6.2, the kind key also includes the model, as `<kind tag>[:<role>]`<model12>`:
 
 - For an Ollama job, the model name comes from `# runner-model: <ollama model name>` in the first 30 lines. Without that tag, the runner takes the model name from a `"model": "..."` literal in the script when there is exactly one.
 - The runner reads that model's digest from Ollama `GET /api/tags`, which works without loading the model, and `model12` is the first 12 hex characters of the digest. When Ollama is unreachable or the model is not listed, `model12` is the model name instead, and the runner logs that.
@@ -105,17 +105,9 @@ A kind is unmeasured until it has one clean run.
 
 For a measured kind, the reservation is the 95th percentile of its last 20 clean runs, plus any error bump (see [Errors, blame, and bumps](#errors-blame-and-bumps)). Since v5.6.2, each record counts with the job's own increase, `vram_delta_mb`, when the record stores it, and with `vram_mb` otherwise. The graphics-memory reservation is at least 256 megabytes (MB).
 
-### Stale-estimate reset and expiry
+### Measurement expiry
 
-Since v5.6.4, the runner measures a kind again when an estimate that is too high holds queued jobs back, and when a measurement gets old. An estimate can be too high, for example, after another application loaded a model during a measured run.
-
-The blocked reset works as follows. The runner watches for a queued gpu-lane job that the graphics-memory reservation check holds back. A job held back for another reason does not count, such as the busy gate, a running unmeasured job, short system memory, or a hold for the other local model server. If such a job stays blocked while graphics-card compute use stays below `RUNNER_STALE_UTIL_PCT` (50%) for `RUNNER_STALE_BLOCKED_S` (60s), the runner resets the kinds of the running gpu-lane jobs and of the blocked queued jobs.
-
-A reset puts a reset marker on the kind. The records stay in `gpu_kind_stats.json` behind the marker, but earlier samples stop counting, so the kind is unmeasured again. The runner logs `STALE RESET: gpu util <u>% < <50>% while queued job blocked on VRAM for <60>s, kinds reset: ...`. The 60s timer starts over whenever the condition clears.
-
-A kind that the blocked reset already reset in the last `RUNNER_FORCE_RESET_COOLDOWN_S` (3600s, 1 hour) is skipped. A genuinely large job, which does not fit beside the running jobs, is thus measured again once and does not loop.
-
-The expiry works as follows. A kind whose newest clean sample, after any reset marker, is older than `RUNNER_MEASURE_MAX_AGE_S` (86400s, 24 hours) becomes unmeasured. The runner puts a reset marker after its records, so the old samples do not count in the next reservation. A value of 0 turns the expiry off.
+Since v5.6.4, a kind whose newest clean sample, after any reset marker, is older than `RUNNER_MEASURE_MAX_AGE_S` (86400s, 24 hours) becomes unmeasured. The runner puts a reset marker after its records, so the old samples do not count in the next reservation. A value of 0 turns the expiry off. Since v5.6.5, this expiry is the only automatic way the runner measures a kind again.
 
 ### When a gpu-lane job starts
 
@@ -146,6 +138,11 @@ flowchart TD
 - A gpu-lane job that ends with a non-zero exit and an out-of-memory error is requeued once. The retry runs alone only when the crashed job is itself the blamed job. When a newer gpu-lane job is blamed, the retry runs normally, not alone.
 - A kind is marked suspect when it got two or more blame bumps within its last 10 runs, or when its clean solo peaks spread widely (largest above 1.5 times the median). The flag is a report that suggests splitting the kind tag. The flag does not change scheduling by itself.
 - After each clean solo run, a kind's bump drops by 10% of its size right after it was last raised, so the bump is gone after 10 clean solo runs. A new bump resets the fade. A fade never clears a suspect flag.
+
+Since v5.6.5, the runner also gives two warnings. A warning does not stop the job, does not blame any job, and does not bump a reservation. Each warning is written once per job as `WARNING (runner): ...` in `runner.log` and in the job log, and the runner sends a notification.
+
+- **Ollama model already spilled.** When a job that uses Ollama starts and a model on the runner's Ollama (port 11434) is already partly on the processor, the runner warns: `WARNING (runner): Ollama model already spilled to CPU/RAM when job started: ...`. A spill on the other local model server's Ollama (port 11435) does not warn. A model that spills after the job starts is still an error, with the usual blame.
+- **Shared graphics memory.** On Windows, the runner reads the `GPU Process Memory\Shared Usage` counter for the process tree of each running gpu-lane job, without opening a window. If the tree holds more than `RUNNER_SHARED_SPILL_MB` (512 MB) of shared graphics memory, which is system memory (DRAM), for `RUNNER_SHARED_SPILL_S` (16s), the runner warns: `WARNING (runner): GPU job spilling to shared memory (DRAM+CPU): <X> MB shared GPU memory for <16>s`. A value of 0 turns this check off. Without the counter, or on other systems, the runner skips the check.
 
 ### Ollama jobs
 
@@ -253,7 +250,8 @@ sys.exit(0)
 
 The runner works best for repeatable, batchable background work split into many small-to-medium jobs.
 
-- **Prefer many short workers, about 1m to 30m each, over one multi-hour job.** The runner adds parallelism across jobs, not inside one job. Short jobs also keep unmeasured runs and 24-hour re-measurements brief, because nothing new starts while an unmeasured job runs. They let runner reloads swap in at natural idle gaps, and they keep retries after an out-of-memory error or exit 75 cheap.
+- **Keep each gpu-lane job small in both graphics memory and runtime whenever possible, about 1m to 30m each.** Split the work into small-memory, short workers, so the runner can pack the card tightly without large gaps that no queued job can fill. Use a large-memory gpu-lane job only when the model or the task cannot be split. The runner adds parallelism across jobs, not inside one job. Short jobs also keep unmeasured runs and 24-hour re-measurements brief, because nothing new starts while an unmeasured job runs. They let runner reloads swap in at natural idle gaps, and they keep retries after an out-of-memory error or exit 75 cheap.
+- **Prefer gpu-lane work with high graphics-card compute use relative to its graphics memory.** Each running job should keep the card busy, rather than hold a large amount of graphics memory while it waits on the processor or on disk input and output.
 - **Keep memory use consistent within a kind.** A reservation comes from the 95th percentile of the kind's clean peaks. Mixing light and heavy jobs under one kind tag over-reserves for the light ones and can trip the suspect flag. Put settings that change memory use into the kind tag, for example `vision:p4` versus `vision:p8`. Do not reuse a measured kind tag for unrelated one-off jobs.
 - **Split shared-model work into one load job plus many parallel workers.** Use `# runner-role: load` to hold the model's memory once, and `# runner-role: worker` for the batch jobs, so each worker reserves only its own working memory (see [Load jobs and worker jobs](#load-jobs-and-worker-jobs)).
 - **Make jobs safe to retry.** The runner requeues a job that crashes with an out-of-memory error once. A worker exits 75 when its model is not loaded, and a job held for the other local model server for 6h ends with exit 75 before it starts. A retried or resubmitted job should skip units it already finished, and it should write outputs without corrupting partial work.
@@ -267,8 +265,7 @@ The runner works best for repeatable, batchable background work split into many 
 The load can come from a load job or another application.
 
 - A concurrent load can only overestimate the kind's memory need, never underestimate it. An overestimate cannot cause an out-of-memory error. At worst, the runner schedules fewer jobs in parallel for a while.
-- If an inflated estimate holds queued jobs back while graphics-card compute use stays below 50% for 60s, the [stale-estimate reset](#stale-estimate-reset-and-expiry) marks the running and blocked kinds unmeasured, so they are measured again cleanly. A 1-hour cooldown per kind keeps a genuinely large job from looping.
-- Measurements also expire after 24 hours, so a stale estimate refreshes on its own even when no queue is blocked.
+- Measurements expire after 24 hours (see [Measurement expiry](#measurement-expiry)), so a stale estimate refreshes on its own.
 - In normal use, submitting the worker jobs after the model is loaded already avoids the overlap (step 2 of [Load jobs and worker jobs](#load-jobs-and-worker-jobs)). The worst case is temporary caution that corrects itself, so the runner adds no wait for the model to be ready and no model-server hooks.
 - To reset a kind at once, clear its entry in `gpu_kind_stats.json` while the runner is stopped.
 
