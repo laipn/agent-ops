@@ -3,10 +3,10 @@
 Agent-operations rules, kept next to the code they govern.
 
 - `AGENTS.md`: the rules for working on the computer and the shared box. Each rule is marked as policy or as enforced by code. It also holds the policy for logging section use in large docs.
-- `runner/job_runner.py`: the hidden job runner (v5.6.6) that runs computer jobs.
+- `runner/job_runner.py`: the hidden job runner (v6.0.0) that runs computer jobs. Its gpu lane finds each job kind's worker count by trying: it adds one worker while the card has room and removes workers on overload.
 - `runner/templates/bp_unpack.py`: unpacks and verifies a staged zip.
 - `runner/templates/bp_push.py`: skeleton of a push job that pushes serially and fast-forward only.
-- `runner/tests/`: dry-run tests for the gpu-lane admission of runner v5.6.0 (no count cap, the 95% busy gate, blame on the job admitted last, and suspect kinds), and of measuring unmeasured kinds beside running jobs in v5.6.3, and of the measurement expiry in v5.6.4 (`test_gpu_v563.py`), and the spill warnings in v5.6.5 (`test_gpu_v565.py`). They use fake graphics memory and need only the standard library: `python runner/tests/test_gpu_cap.py`.
+- `runner/tests/`: tests for the gpu lane of runner v6.0.0 (`test_gpu_v600.py`): the start at one worker, probing one more worker, the overload signals, killing and requeueing the newest worker, the probe backoff, the one-worker floor, one kind at a time, and the Goose hold. They use fake graphics-card readings and need only the standard library: `python runner/tests/test_gpu_v600.py`, or `python -m pytest runner/tests`.
 
 ## Local config
 

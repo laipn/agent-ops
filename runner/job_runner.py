@@ -1,85 +1,49 @@
-# Hidden lane-based job runner v5.6.6.
-# v5.6.6: NO OUTSIDE-GPU-PROCESS CHECK. The v5.6.3 check that marked an unmeasured run unclean when a new GPU process
-#    outside the runner appeared is removed. A model server such as Ollama starts its own GPU process (llama-server) outside the
-#    job process tree, so that check rejected clean load runs. An unmeasured run is clean when exit 0, no error, and no other
-#    gpu-lane or resolve-lane job started or finished during its run.
-# v5.6.5: SPILL WARNINGS (warning only: no kill, no blame, no reservation bump).
-#    ALREADY-SPILLED OLLAMA MODEL: when an Ollama job starts and a model on the runner's Ollama (port 11434) is already spilled to
-#    the CPU/RAM, the runner writes "WARNING (runner): Ollama model already spilled to CPU/RAM when job started: ..." to runner.log
-#    and the job log, and notifies ("spill_warn"), once per job. A spill on the other Ollama (port 11435) does not warn.
-#    SHARED GPU MEMORY: on Windows the monitor samples the "GPU Process Memory\Shared Usage" counter for each running gpu-lane
-#    job's process tree, without a window (PDH through ctypes). If the tree holds more than RUNNER_SHARED_SPILL_MB (512) MB of shared
-#    GPU memory for RUNNER_SHARED_SPILL_S (16) seconds, the runner writes "WARNING (runner): GPU job spilling to shared memory
-#    (DRAM+CPU): <X> MB shared GPU memory for <16>s" to runner.log and the job log, and notifies ("shared_spill"), once per job.
-#    0 disables the check. Without the counter, or off Windows, the check is skipped.
-# v5.6.4: MEASUREMENT EXPIRY (replaces the whole-card overestimate ratio reset).
-#    EXPIRY: a kind whose newest clean sample (after its reset marker) is older than RUNNER_MEASURE_MAX_AGE_S (86400, 24 h) is
-#    treated as unmeasured; 0 disables the expiry.
-# v5.6.5: the v5.6.4 blocked-on-VRAM reset is removed; only the 24 h measurement expiry remains.
-# Design: expands the simple manual check of graphics memory before and after starting an application, where the difference is what it needs.
-#    The runner automates that check. It records each job's peak rise over the card's level at the job's start, counts only clean runs
-#    in which nothing else started or stopped, and resets estimates that drift too high.
-# v5.6.3: ONE UNMEASURED JOB AT A TIME, BESIDE RUNNING JOBS.
-#    ADMISSION: no new gpu-lane or resolve-lane job starts while an unmeasured gpu job runs, so at most one unmeasured job runs at a
-#    time. An unmeasured job may itself start beside already-running measured jobs when the usual checks pass (busy gate, free memory
-#    for its requested VRAM plus the margin, promised memory). A job requeued to run alone after an OOM still runs alone, as before.
-#    MEASURE: whole-card sampling, unchanged. An unmeasured job's measurement is the card's peak rise over the card level at its
-#    start. It counts as clean only if exit 0, no error, and no other gpu-lane or resolve-lane job started or finished during its run.
-#    Measured jobs keep the earlier rule: a clean run is solo (no other gpu-lane or resolve-lane job at any time during the run).
-# --- v5.6.2 notes below ---
-# v5.6.2: LOAD JOBS AND WORKER JOBS.
-#    ROLE TAG: "# runner-role: load" or "# runner-role: worker" in a gpu-lane job's first 30 lines. The runner keys that job's stats and
-#    reservation by "<kind>:<role>", so a load job and a worker job that share a # runner-kind tag never mix their measurements.
-#    Any other role value is ignored and logged. Without the tag nothing changes.
-#    OLD RECORDS: a kind's reservation (and the suspect spread check) uses each record's vram_delta_mb, the job's own peak increase,
-#    when the record has it, and vram_mb otherwise. Records written before v5.6.1 stored the loaded Ollama model size inside vram_mb,
-#    so this drops that addition from old records at once.
-#    WORKER EXIT CODE: a worker job that finds its model not loaded exits with code 75 and does nothing else. Only exit-0 runs are
-#    clean measurements (gj_end: use = solo and exit 0 and no error), so such a run is recorded but never used, and the finish
-#    notification reports it as failed. The submitter then runs the load job again and resubmits the failed worker jobs.
-#    MODEL IN THE KEY: the stats key of a gpu-lane job becomes "<kind tag>[:<role>]@<model12>". For an Ollama job, model12 is the first
-#    12 hex of the model's digest from Ollama GET /api/tags (read only, no load). The model name comes from "# runner-model: <name>" in
-#    the first 30 lines, else from exactly one distinct "model": "..." literal in the script. When Ollama is unreachable or the model is
-#    not listed, model12 is the model name, and runner.log says so. A job with "# runner-model-file: <path>" (whisper or demucs weights)
-#    uses the first 12 hex of that file's sha256, cached by path, size and mtime. Other jobs keep their key. A new key starts unmeasured,
-#    so its first run is alone. Settings that change memory use stay in the kind tag itself, e.g. "# runner-kind: vision:p4".
-#    The full key is logged (kind=...) and is the key in gpu_kind_stats.json. Older stats entries stay but are no longer used.
-# --- v5.6.1 notes below ---
-# v5.6.1: OLLAMA MEASUREMENT. At the end of a gpu-lane job, gj_end records vram_mb as the job's own peak graphics-memory increase
-#    (delta) only. Before v5.6.1 it added the size of the Ollama model loaded on 11434 at the job's start for any job flagged as using
-#    Ollama, so a job that started with the model already loaded recorded the model size on top of its own increase and its kind
-#    reserved that memory again at admission. ollama_loaded_at_start_mb stays in each record for information only. Records written
-#    before v5.6.1 keep their old vram_mb. The v4 lane note below no longer says gpu jobs run one at a time.
-#    Recommended practice for Ollama: a load job loads the model with a keep_alive window (for example 10m) and exits 0 right away;
-#    Ollama keeps the model loaded until that window passes with no request. Worker jobs use the loaded model
-#    and exit with code 75 without doing anything else when it is not loaded. See AGENTS.md, "Graphics-card admission and model jobs".
-# --- v5.6.0 notes below ---
-# v5.6.0 (per the streamer 2026-12-16 03:05): NO DEFAULT COUNT CAP ON GPU JOBS. The gpu lane no longer stops at 3 running jobs by
-#    default. How many gpu jobs run at once is decided by the v5.4.0 admission checks: VRAM reservation (p95 of the last 20 clean solo
-#    runs + 1.5 GB), the RAM reserve + 2 GB check, the GPU/CPU busy gate (95% since v5.6.0), solo runs for unknown or unmeasured kinds and for OOM
-#    requeues, the 10 min fairness bound, and the Goose hold and preempt. A count cap applies only when RUNNER_GPU_MAX is set to a
-#    positive number in the runner's environment; unset, empty, 0 or unreadable means no cap. The gaming policy (scale local models to
-#    free graphics memory while the computer's owner is gaming) is unchanged. The resolve lane (one at a time) and the cpu lane (two at a
-#    time) are unchanged.
-#    BUSY GATE 95% (per the streamer 2026-12-16 03:08): while another gpu job runs, a queued gpu job starts only while GPU utilization
-#    and CPU busy are below 95% (was 90%). Both stay configurable with RUNNER_GPU_UTIL_MAX and RUNNER_CPU_MAX.
-#    OOM BLAME (per the streamer 2026-12-16 03:10): when an oom, spill or swap is flagged while 2 or more gpu jobs run, the runner blames
-#    the gpu job admitted last ("the last who entered broke the camel's back"): that job's kind gets the reservation bump, not the kind of
-#    the job that printed the error, unless the erroring job is itself the newest. The job that crashed is still requeued once: alone when
-#    it is the blamed (newest) job or ran alone, normally (not alone, its own reserve unchanged) when a newer gpu job is blamed. A job
-#    running alone blames itself. A still-running newest job is never killed. The blamed job and the reason are logged in runner.log and in
-#    the erroring job's "ERROR (runner)" lines, and recorded in the "why" field of the bump in gpu_kind_stats.json.
-#    KIND SUSPECT (per the streamer 2026-12-16 03:12): a kind whose estimate is consistently off is flagged as a likely misclassification
-#    (one runner-kind tag lumps jobs with different memory needs). A kind is suspect when it got 2 or more blame bumps within its last 10
-#    runs, or when its clean solo peaks over the last 20 runs (at least 5) spread widely: max > 1.5 x median. The runner writes
-#    "KIND SUSPECT (runner): <kind> ..." with the numbers and the jobs involved to runner.log and the job's log, sends it once per kind per
-#    day through the immediate notify path, and records it under the kind in gpu_kind_stats.json as "suspect": {"since", "reason"}.
-#    The message suggests splitting the tag with a :setting suffix (for example by model or resolution). Scheduling does not change for a
-#    suspect kind beyond what the bumps already do.
-#    BUMP FADE (per the streamer 2026-12-16 03:21): error bumps fade. After each clean solo run of a kind (exit 0, no oom, spill or
-#    swap), that kind's bump_mb and ram_bump_mb drop by 10% of the bump's size right after it was last raised, so a bump is gone after
-#    10 clean solo runs. A new bump resets the fade. A bump never goes below 0. Each fade step is logged in runner.log, and the fade
-#    steps stay in the bumps history in gpu_kind_stats.json. A fade never clears a KIND SUSPECT flag.
+# Hidden lane-based job runner v6.0.0.
+# v6.0.0: ADAPTIVE GPU WORKERS. The gpu lane no longer estimates graphics memory. Each gpu job kind keeps its own worker count,
+#    num_workers, and the runner finds it by trying: it adds one worker while there is room and takes workers away as soon as the
+#    computer shows overload (additive increase; the decrease goes straight to the worker count that is still running).
+#    STATE: gpu_workers.json beside the runner. Per kind: num_workers (starts at 1, floor 1, ceiling RUNNER_GPU_MAX when set, else
+#    RUNNER_GPU_MAX_WORKERS, default 8), probe_backoff_s (starts at RUNNER_PROBE_BASE_S, 30 s), next_probe_at, probing and probe_until.
+#    "requeues" counts how often the runner requeued each job. A restart closes any open probe window.
+#    KIND: the key from "# runner-kind:", "# runner-role:" and the model, as since v5.6.2 (notes below). A gpu job without a kind tag
+#    that matches no known kind is "unknown". Unknown jobs run one at a time, as they did in v5.6.x, and never probe.
+#    ONE ACTIVE KIND: while gpu jobs run, the active kind is the oldest running gpu job's kind. With none running, the kind admitted
+#    last stays active while a queued job of it is ready to start (not waiting on a queued or running "# runner-after:" job); otherwise
+#    the oldest queued gpu job that is ready picks the kind. Queued gpu jobs of other kinds wait, so one kind's overload never lowers
+#    another kind's count.
+#    ADMIT: a queued job of the active kind starts while fewer than num_workers jobs of that kind run.
+#    PROBE (+1): when num_workers jobs run and more of the kind wait, the runner raises num_workers by 1 and starts one more job if all
+#    of these hold: num_workers is below the ceiling; no probe window is open; next_probe_at has passed; nothing started or was killed
+#    for that kind in the last RUNNER_GPU_UTIL_WINDOW_S (20 s); the average GPU use over that window, from at least 4 samples, is below
+#    RUNNER_GPU_UTIL_FULL (85%); and no overload signal shows. The probe opens a RUNNER_PROBE_WINDOW_S (60 s) window and sets
+#    next_probe_at to now plus probe_backoff_s. A window that closes with no overload keeps the higher count and resets
+#    probe_backoff_s to its base.
+#    OVERLOAD SIGNALS: (a) VRAM spill: the gpu jobs' process trees hold more than RUNNER_SHARED_SPILL_MB (512) MB of shared GPU memory
+#    (the Windows counter GPU Process Memory\Shared Usage, read through PDH without a window) for RUNNER_SHARED_SPILL_S (16) s, or a
+#    model on the runner's Ollama (port 11434, GET /api/ps) newly shows size_vram below size; (b) RAM swap: system RAM at 96% or more
+#    for 16 s; (c) CUDA OOM: out-of-memory text in a running gpu job's output, or a gpu job that exits non-zero with out-of-memory
+#    text or STATUS_NO_MEMORY. A spill on port 11435 (Goose) is not a signal. An Ollama spill counts once, when it appears, because
+#    killing workers does not move a loaded model back to the card. A model already spilled when the kind's batch started does not
+#    count; the v5.6.5 start warning for it stays.
+#    KILL NEWEST: on a signal while 2 or more jobs of the active kind run, the runner kills the newest one's process tree, requeues it
+#    at the front of the inbox, and sets num_workers to the count still running. For RUNNER_OVERLOAD_SETTLE_S (20 s) after a kill it
+#    ignores new signals so memory can settle; a signal that persists after that kills the next newest job. A job that crashed with an
+#    OOM counts as the removed worker: num_workers drops to the count still running, nothing else is killed, and the job is requeued.
+#    A job is requeued at most RUNNER_GPU_REQUEUE_MAX (3) times; after that it ends as failed. A requeued run sends no webhook.
+#    BACKOFF: a signal inside a probe window doubles probe_backoff_s, up to RUNNER_PROBE_MAX_S (1800 s). Every signal closes the probe
+#    window and sets next_probe_at to now plus probe_backoff_s. num_workers itself never halves.
+#    FLOOR: with one job of the kind running the runner never kills. It writes "GPU OVERLOAD AT FLOOR" to runner.log and the job log
+#    and notifies ("overload_floor") at most once per RUNNER_FLOOR_WARN_S (600 s) per kind, for example when the Ollama model itself
+#    spilled or one worker swaps, and lets the job finish. A hard OOM exit still ends and is requeued as above.
+#    REMOVED: VRAM reservations, p95 estimates, clean and disturbed measurements, unmeasured runs alone, the 24 h measurement expiry,
+#    blame bumps and their fade, KIND SUSPECT, the GPU/CPU busy gate, the 10 min starvation bound, and gpu_kind_stats.json (left on
+#    disk, no longer read).
+#    KEPT: lanes, hidden execution, cancel files, chains, locks, the Goose hold and preempt, notify, rule tags, local config, self-reload.
+# v5.6.2 notes kept: ROLE TAG "# runner-role: load" or "worker" keys a job as "<kind>:<role>"; any other value is ignored and logged.
+#    MODEL IN THE KEY: "<kind tag>[:<role>]@<model12>". model12 is the first 12 hex of the Ollama model digest (GET /api/tags, read only)
+#    for the model named by "# runner-model:" or by exactly one "model": "..." literal, or the first 12 hex of the sha256 of the file
+#    named by "# runner-model-file: <path>". When Ollama is unreachable or the model is not listed, it is the model name, and runner.log
+#    says so. A worker job whose model is not loaded exits 75 and does nothing else.
 # --- v5.5.3 notes below ---
 # v5.5.3: LOCAL CONFIG. Machine-specific values live in runner_local.json next to this file (never committed):
 #    notify_url (completion webhook), job_cwd, build_path, vod_work, and lane_prefixes (job-name prefix meanings, documentation only).
@@ -98,22 +62,6 @@
 #    bad rule tag | declared hand fix), detail, project. The project folder comes from "# runner-project: <folder under VOD-work>"
 #    or from exactly one VOD-work folder named in the job. verify_build.py fails "ready" while a record has no root-cause note in
 #    root-causes.jsonl. Tagging is read only after jobs\runner.log shows v5.5.0 started.
-# --- v5.4.0 notes below ---
-# v5.4.0 (per the streamer 2026-12-15 04:02, trial): GPU ADMISSION CONTROL replaces "one gpu job at a time". Each gpu-lane job has a kind:
-#    "# runner-kind: <kind>[:<setting>]" (vision, whisper, parakeet, demucs, diarization, other; e.g. vision:p4), else inferred from the
-#    script when exactly one of qwen-vl/llava, faster_whisper, parakeet, demucs, pyannote matches, else "unknown". While gpu jobs run, a
-#    monitor thread samples nvidia-smi (used VRAM, util), system RAM and CPU every 2 s; at the end the per-job peak VRAM/RAM delta is saved
-#    to gpu_kind_stats.json next to this file (the job's own increase only; before v5.6.1 Ollama-backed kinds also added the model
-#    VRAM already loaded on 11434 at start). A kind's reserve = p95 of its last 20 clean solo runs + any error bump. A queued gpu job starts when
-#    reserve + 1.5 GB fits free VRAM minus what running jobs were promised but have not used yet, free RAM fits its RAM reserve + 2 GB,
-#    and GPU util / CPU are under 90% (95% since v5.6.0; only checked when another gpu job runs). Up to 3 gpu jobs at once (no default cap since v5.6.0). Unknown/unmeasured kinds run
-#    alone (old behaviour, "# runner-vram-gb" still sets their need). A job that cannot start is skipped and later ones may start, but
-#    once it has waited 10 min (RUNNER_GPU_STARVE_S) no later gpu job starts until it does. Goose preempt still applies. Errors: CUDA/
-#    system out-of-memory text in the job output or exit 0xC0000017 -> status "oom"; an Ollama model (11434 or 11435, GET /api/ps)
-#    newly showing size_vram < size -> "spill"; RAM load >= 96% for 16 s -> "swap". Each writes "ERROR (runner): ..." to the job log
-#    and runner.log, pings the webhook at once (running=true) and again at the end with that status regardless of duration or
-#    "runner-notify: never", and raises that kind's reserve. A gpu job that ends non-zero with an OOM is requeued once to run alone.
-#    Nothing is ever killed for these; Goose and its Ollama are only read.
 # --- v5.3.1 notes below ---
 # v5.3.1 (per the streamer 2026-12-15 03:51): GOOSE PREEMPT. When a gpu-lane job, or a heavy resolve-lane job, needs more VRAM
 #    ("# runner-vram-gb", default 4) than is free, and Goose's Ollama (GET /api/ps on 11435) lists a model, Goose has been quiet for at
@@ -122,7 +70,7 @@
 #    {"model": <name>, "keep_alive": 0} on the same Ollama, waits up to 30 s for /api/ps to stop listing it, re-reads free VRAM and logs
 #    "GOOSE PREEMPT: unloaded <model>, idle <N>m, free <before>-><after> GB" in runner.log and the job's log. It never stops or kills the
 #    Goose app or its Ollama, never changes Goose settings, and never touches the job Ollama on 11434. If the unload fails it logs that and
-#    falls back to the existing VRAM wait. A failed attempt is not retried for the same job for 60 s.
+#    still starts the job (v6.0.0). A failed attempt is not retried for the same job for 60 s.
 # --- v5.3.0 notes below ---
 # v5.3.0 (per the streamer 2026-12-15 03:47): COMPLETION NOTIFY. When a job's run ends (done, failed, timeout or cancelled) and it ran for
 #    NOTIFY_MIN_S seconds or more (default 120, env RUNNER_NOTIFY_MIN_S), or its first 30 lines carry "# runner-notify: always", the runner
@@ -165,9 +113,8 @@
 # .py jobs run under the venv's python.exe with CREATE_NO_WINDOW and the jobs\site sitecustomize guard; .ps1 jobs in hidden powershell.
 # v4 adds LANES, picked by a header line in the job's first 30 lines:   # runner-lane: resolve | gpu | cpu
 #    resolve : anything driving the Resolve scripting API; one at a time.
-#    gpu     : CUDA work (whisper, pyannote, demucs, ollama, vision); several at once when their reservations fit (since v5.4.0). Before it starts the runner checks free VRAM
-#              with nvidia-smi (hidden); "# runner-vram-gb: N" sets the need (default 4). Not enough free -> it waits and logs the wait
-#              (nobody's model is ever unloaded).
+#    gpu     : CUDA work (whisper, pyannote, demucs, ollama, vision). Since v6.0.0 how many run at once is the active kind's adaptive
+#              num_workers (see v6.0.0). "# runner-vram-gb: N" (default 4) is used only for the Goose preempt check.
 #    cpu     : ffmpeg analysis, downloads, file ops; up to 2 at a time.
 #    (none)  : "exclusive": starts only when it is first in the queue and every lane is idle, and blocks all other jobs while it runs,
 #              so untagged jobs behave exactly as under v3.
@@ -205,7 +152,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v5.6.6"
+VER="v6.0.0"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -561,7 +508,7 @@ def notify(name,lane,code,why,dur,lp,pref,errs=None,kind=None):
         errs=errs or {}
         if not errs and pref=="never": return
         if not errs and pref!="always" and dur<NOTIFY_MIN_S: return
-        if errs: status=[s for s in ("oom","spill","swap") if s in errs][0]
+        if errs: status=([s for s in ("oom","spill","shared_spill","swap") if s in errs] or sorted(errs))[0]
         elif code==0: status="done"
         elif why and why.startswith("timeout"): status="timeout"
         elif why: status="cancelled"
@@ -615,14 +562,8 @@ def goose_preempt(name,lp,need_mb,vm):
             with open(lp,"a",encoding="utf-8") as lf: lf.write(time.strftime("%H:%M:%S ")+msg+"\n")
         except Exception: pass
         return None
-# ---------------- v5.4.0 GPU admission control (VRAM reservation) ----------------
-GPU_MARGIN_MB=float(os.environ.get("RUNNER_GPU_MARGIN_GB") or 1.5)*1024.0
-RAM_MARGIN_MB=float(os.environ.get("RUNNER_RAM_MARGIN_GB") or 2.0)*1024.0
-GPU_STARVE_S=float(os.environ.get("RUNNER_GPU_STARVE_S") or 600)
-GPU_UTIL_MAX=float(os.environ.get("RUNNER_GPU_UTIL_MAX") or 95)   # v5.6.0: was 90
-CPU_BUSY_MAX=float(os.environ.get("RUNNER_CPU_MAX") or 95)   # v5.6.0: was 90
+# ---- v6.0.0 gpu lane: per-kind adaptive num_workers ----
 SAMPLE_S=2.0
-STATS=os.path.join(RS,"gpu_kind_stats.json")
 OLLAMA_PS=("http://127.0.0.1:11434/api/ps","http://127.0.0.1:11435/api/ps")   # read only (GET)
 KIND_RE=re.compile(r"\s*#\s*runner-kind\s*:\s*([A-Za-z0-9:._-]+)")
 ROLE_RE=re.compile(r"\s*#\s*runner-role\s*:\s*(\S+)")   # v5.6.2
@@ -637,30 +578,52 @@ INFER=[("vision",re.compile(r"qwen[0-9.]*-?vl|llava|minicpm-v|moondream",re.I)),
        ("diarization",re.compile(r"pyannote|diarization",re.I))]
 OOM_RE=re.compile(r"CUDA out of memory|OutOfMemoryError|\bout of memory\b|CUBLAS_STATUS_ALLOC_FAILED|cudaErrorMemoryAllocation|cudaMalloc failed|requires more system memory|\bMemoryError\b",re.I)
 OOM_CODES=(3221225495,-1073741801)   # 0xC0000017 STATUS_NO_MEMORY
-STATS_LOCK=threading.Lock()
-GJ={}        # running gpu job -> measurement record
+def _envf(name,default):
+    try: return float(os.environ.get(name) or default)
+    except Exception: return float(default)
+GPU_MAX_WORKERS=max(1,_gpu_cap() or int(_envf("RUNNER_GPU_MAX_WORKERS",8)))
+PROBE_BASE_S=_envf("RUNNER_PROBE_BASE_S",30)
+PROBE_MAX_S=_envf("RUNNER_PROBE_MAX_S",1800)
+PROBE_WINDOW_S=_envf("RUNNER_PROBE_WINDOW_S",60)
+UTIL_FULL=_envf("RUNNER_GPU_UTIL_FULL",85)
+UTIL_WINDOW_S=_envf("RUNNER_GPU_UTIL_WINDOW_S",20)
+UTIL_MIN_SAMPLES=4
+SETTLE_S=_envf("RUNNER_OVERLOAD_SETTLE_S",20)
+SWAP_LOAD=96.0; SWAP_S=16.0
+SHARED_MB=_envf("RUNNER_SHARED_SPILL_MB",512)
+SHARED_S=_envf("RUNNER_SHARED_SPILL_S",16)
+OL_EVERY_S=10.0
+REQUEUE_MAX=int(_envf("RUNNER_GPU_REQUEUE_MAX",3))
+FLOOR_WARN_S=_envf("RUNNER_FLOOR_WARN_S",600)
+WSTATE=os.path.join(RS,"gpu_workers.json")
+CTRL=threading.RLock()   # num_workers state; take it before STATE, never inside STATE
+GJ={}        # running gpu job -> {"kind","src","ollama","t0","prespill"}
 JERR={}      # running job -> {status: message} flagged while it runs
 LOGOFF={}    # running job -> byte offset in its log where this run's output starts
-GWAIT={}     # queued gpu job -> first time it could not be admitted
+KILLREQ={}   # running gpu job -> why the runner kills it (overload, newest worker)
+CHANGED={}   # kind -> last time a job of it started or was killed
+FLOORLOG={}  # kind -> last floor warning time
 GPU_SAMPLES=[]
-BLAME={}     # erroring gpu job -> {"errors": set, "blamed", "bkind", "newest_self", "alone", "why"}
-SUSPECT_CTX={}  # job and log of the run whose end is being handled, for KIND SUSPECT lines
-BLAMED_RUNS={}  # blamed job -> its t0, so one bump per blamed run even when several jobs report the same event
-def load_stats():
+SIG={"swap_since":None,"ram_load":None,"shared_since":None,"shared_mb":0.0,"shared_per":{},"ol_base":set(),"ol_new":None,"ol_t":0.0,"settle_until":0.0}
+SHARED_LOGGED=[False]
+def load_wstate():
     try:
-        with open(STATS,encoding="utf-8") as f: s=json.load(f)
+        with open(WSTATE,encoding="utf-8") as f: s=json.load(f)
         if not isinstance(s,dict): raise ValueError("not a dict")
     except Exception: s={}
-    s.setdefault("kinds",{}); s.setdefault("requeued",{}); s.setdefault("solo",[])
+    if not isinstance(s.get("kinds"),dict): s["kinds"]={}
+    if not isinstance(s.get("requeues"),dict): s["requeues"]={}
+    for k in s["kinds"].values():
+        if isinstance(k,dict): k["probing"]=False; k["probe_until"]=0.0
     return s
-STATS_MEM=load_stats()
-def save_stats():
+WS=load_wstate()
+def save_wstate():
     try:
-        with STATS_LOCK:
-            tmp=STATS+".tmp"
-            with open(tmp,"w",encoding="utf-8") as f: json.dump(STATS_MEM,f,indent=1)
-            os.replace(tmp,STATS)
-    except Exception as e: rlog("gpu stats: could not save %s (%s)"%(STATS,type(e).__name__))
+        with CTRL:
+            tmp=WSTATE+".tmp"
+            with open(tmp,"w",encoding="utf-8") as f: json.dump(WS,f,indent=1)
+            os.replace(tmp,WSTATE)
+    except Exception as e: rlog("gpu workers: could not save %s (%s)"%(WSTATE,type(e).__name__))
 def gpu_sample():
     """{'used','free','total','util'} in MB/% for the largest GPU, or None."""
     fake=os.environ.get("RUNNER_FAKE_VRAM_FREE_MB")
@@ -693,18 +656,6 @@ def mem_status():
         for l in open("/proc/meminfo"):
             k,v=l.split(":",1); d[k]=float(v.split()[0])/1024.0
         return {"load":100.0*(1-d["MemAvailable"]/d["MemTotal"]),"avail":d["MemAvailable"],"total":d["MemTotal"]}
-    except Exception: return None
-_CPU_LAST=[None]
-def cpu_pct():
-    """Whole-machine CPU busy % since the previous call, or None."""
-    try:
-        if not IS_NT: return None
-        i=ctypes.c_ulonglong(); k=ctypes.c_ulonglong(); u=ctypes.c_ulonglong()
-        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(i),ctypes.byref(k),ctypes.byref(u)): return None
-        cur=(i.value,k.value,u.value); last=_CPU_LAST[0]; _CPU_LAST[0]=cur
-        if not last: return None
-        di=cur[0]-last[0]; dt=(cur[1]-last[1])+(cur[2]-last[2])
-        return max(0.0,min(100.0,100.0*(1-di/float(dt)))) if dt>0 else None
     except Exception: return None
 def _job_kind_base(path):
     """(kind key, 'tag'|'inferred'|'none', uses_ollama). Tag '# runner-kind: vision:p4' wins; else inferred from the script when exactly one kind matches; else 'unknown'."""
@@ -789,138 +740,6 @@ def job_kind(path):
     except Exception: txt=""
     JOBMODEL[path]=job_model(txt)
     return with_model(path,_job_kind_base(path),txt)
-def rec_vram(r):
-    """v5.6.2: a record's graphics-memory figure for reservations: the job's own increase (vram_delta_mb) when stored, else vram_mb."""
-    v=r.get("vram_delta_mb")
-    return float(v) if isinstance(v,(int,float)) else float(r.get("vram_mb",0))
-def p95(xs):
-    xs=sorted(xs)
-    if not xs: return 0.0
-    return xs[max(0,int(-(-0.95*len(xs)//1))-1)]
-def counted_runs(k):
-    """Records of a kind's stats entry that still count: those after its reset marker (v5.6.3)."""
-    return k.get("runs",[])[int(k.get("reset_after",0)):]
-def kind_reserve(kind):
-    """(vram_mb, ram_mb) to reserve for a kind: p95 of its last 20 clean solo runs plus its error bump; None when unmeasured."""
-    expire_kind(kind)
-    with STATS_LOCK:
-        k=STATS_MEM["kinds"].get(kind)
-        if not k: return None
-        runs=[r for r in counted_runs(k) if r.get("use")][-20:]
-        bump=float(k.get("bump_mb",0)); rbump=float(k.get("ram_bump_mb",0))
-    if not runs: return None
-    return (max(p95([rec_vram(r) for r in runs]),256.0)+bump, max(p95([r.get("ram_mb",0) for r in runs]),0.0)+rbump)
-def blame_event(name,status):
-    """Decide which running gpu job is blamed for an oom/spill/swap seen on <name>, once per run of <name>. Never raises."""
-    try:
-        with STATE:
-            b=BLAME.get(name)
-            if b is not None:
-                b["errors"].add(status); return b
-            running=[(k,g) for k,g in GJ.items() if k in RUN and RUN.get(k)=="gpu"]
-            names=[k for k,_ in running]
-            if name in GJ and name not in names: running.append((name,GJ[name])); names.append(name)
-            newest=max(running,key=lambda kg:(kg[1]["t0"],kg[0]))[0] if running else name
-            alone=len(running)<=1
-            if alone:
-                blamed=name; why="%s in %s; it ran alone, so it blames itself"%(status,name)
-            elif newest==name:
-                blamed=name; why="%s in %s; it is the gpu job admitted last of %d running (%s), so it blames itself"%(status,name,len(running),", ".join(sorted(names)))
-            else:
-                blamed=newest; why="%s in %s; blamed %s, the gpu job admitted last of %d running (%s)"%(status,name,newest,len(running),", ".join(sorted(names)))
-            bk=(GJ.get(blamed) or {}).get("kind")
-            bt0=(GJ.get(blamed) or {}).get("t0")
-            b={"errors":{status},"blamed":blamed,"bkind":bk,"bt0":bt0,"newest_self":blamed==name,"alone":alone,"why":why}
-            BLAME[name]=b
-        rlog("GPU BLAME %s: %s; blamed kind %s lane=gpu"%(name,why,bk))
-        return b
-    except Exception as e:
-        try: rlog("GPU BLAME %s failed: %s"%(name,type(e).__name__))
-        except Exception: pass
-        return None
-def _median(xs):
-    xs=sorted(xs); n=len(xs)
-    if not n: return 0.0
-    return xs[n//2] if n%2 else (xs[n//2-1]+xs[n//2])/2.0
-def check_suspect(kind,name,lp):
-    """Flag <kind> as a likely misclassification when its estimate is consistently off. Never raises; never changes scheduling."""
-    try:
-        if not kind or kind=="unknown": return
-        reasons=[]; jobs=[]
-        with STATS_LOCK:
-            k=STATS_MEM["kinds"].get(kind)
-            if not k: return
-            runs=k.get("runs",[])
-            last10=runs[-10:]
-            if last10:
-                t_from=last10[0].get("t","")
-                bumps=[b for b in k.get("bumps",[]) if str(b.get("t",""))>=t_from and "fade_step" not in b]
-            else: bumps=[b for b in k.get("bumps",[]) if "fade_step" not in b]
-            if len(bumps)>=2:
-                reasons.append("%d blame bumps within its last %d runs"%(len(bumps),len(last10)))
-                for b in bumps: jobs.append("bump %s"%b.get("t"))
-                jobs+= [r.get("job") for r in last10]
-            clean=[r for r in counted_runs(STATS_MEM["kinds"].get(kind) or {}) if r.get("use")][-20:]
-            if len(clean)>=5:
-                peaks=[rec_vram(r) for r in clean]; med=_median(peaks); mx=max(peaks)
-                if med>0 and mx>1.5*med:
-                    hi=max(clean,key=lambda r:float(r.get("vram_mb",0))); lo=min(clean,key=lambda r:float(r.get("vram_mb",0)))
-                    reasons.append("clean solo peaks spread widely over its last %d clean solo runs: max %.2f GB (%s) > 1.5 x median %.2f GB (min %.2f GB, %s)"%(len(clean),mx/1024,hi.get("job"),med/1024,min(peaks)/1024,lo.get("job")))
-                    jobs+=[r.get("job") for r in clean]
-            if not reasons: return
-            reason="; ".join(reasons)
-            sus=k.get("suspect") or {}
-            since=sus.get("since") or time.strftime("%Y-%m-%d %H:%M:%S")
-            today=time.strftime("%Y-%m-%d")
-            notify=sus.get("notified_day")!=today
-            k["suspect"]={"since":since,"reason":reason}
-            if notify: k["suspect"]["notified_day"]=today
-            elif sus.get("notified_day"): k["suspect"]["notified_day"]=sus["notified_day"]
-        save_stats()
-        seen=[]; [seen.append(j) for j in jobs if j and j not in seen]
-        base=kind.split(":")[0]
-        msg="KIND SUSPECT (runner): %s looks misclassified: %s. Jobs: %s. Suggested fix: split the # runner-kind tag with a :setting suffix, e.g. %s:<model> or %s:<resolution>, so each setting gets its own estimate."%(kind,reason,", ".join(seen[:20]),base,base)
-        rlog(msg+" (job %s)"%name)
-        try:
-            with open(lp,"a",encoding="utf-8") as lf: lf.write(time.strftime("%H:%M:%S ")+msg+"\n")
-        except Exception: pass
-        if notify: notify_now(name,"gpu","kind_suspect",msg)
-    except Exception as e:
-        try: rlog("kind suspect check failed for %s: %s"%(kind,type(e).__name__))
-        except Exception: pass
-def raise_reserve(kind,why):
-    if not kind or kind=="unknown": return
-    cur=kind_reserve(kind)
-    with STATS_LOCK:
-        k=STATS_MEM["kinds"].setdefault(kind,{"runs":[]})
-        add=max(2048.0,0.5*(cur[0] if cur else 0.0)); k["bump_mb"]=float(k.get("bump_mb",0))+add
-        k.setdefault("bumps",[]).append({"t":time.strftime("%Y-%m-%d %H:%M:%S"),"why":why,"add_mb":round(add)})
-        k["bump_base_mb"]=float(k["bump_mb"]); k["ram_bump_base_mb"]=float(k.get("ram_bump_mb",0)); k["fade_steps"]=0
-    save_stats(); rlog("gpu reserve for kind %s raised by %.1f GB (%s)"%(kind,add/1024,why))
-    check_suspect(kind,SUSPECT_CTX.get("job","?"),SUSPECT_CTX.get("lp",os.devnull))
-def fade_bumps(kind,name):
-    """One fade step after a clean solo run of <kind>. Never raises."""
-    try:
-        with STATS_LOCK:
-            k=STATS_MEM["kinds"].get(kind)
-            if not k: return None
-            b=max(0.0,float(k.get("bump_mb",0))); rb=max(0.0,float(k.get("ram_bump_mb",0)))
-            if b<=0 and rb<=0: return None
-            base=float(k.get("bump_base_mb") or b); rbase=float(k.get("ram_bump_base_mb") or rb)
-            steps=int(k.get("fade_steps",0))+1
-            nb=0.0 if steps>=10 else max(0.0,b-0.10*base)
-            nrb=0.0 if steps>=10 else max(0.0,rb-0.10*rbase)
-            if nb<1.0: nb=0.0
-            if nrb<1.0: nrb=0.0
-            k["bump_mb"]=nb; k["ram_bump_mb"]=nrb; k["fade_steps"]=steps
-            k.setdefault("bumps",[]).append({"t":time.strftime("%Y-%m-%d %H:%M:%S"),"why":"fade after clean solo run %s"%name,"fade_step":steps,
-                                             "bump_mb_before":round(b),"bump_mb_after":round(nb),"ram_bump_mb_before":round(rb),"ram_bump_mb_after":round(nrb)})
-            k["bumps"]=k["bumps"][-400:]
-        save_stats()
-        rlog("gpu bump fade %s kind=%s step %d/10 after clean solo run: bump %.2f -> %.2f GB, RAM bump %.2f -> %.2f GB"%(name,kind,steps,b/1024,nb/1024,rb/1024,nrb/1024))
-    except Exception as e:
-        try: rlog("gpu bump fade failed for %s: %s"%(kind,type(e).__name__))
-        except Exception: pass
 def ollama_spills():
     """Models on either Ollama whose size_vram < size (part of the model is on the CPU). Read only."""
     out=set()
@@ -932,11 +751,6 @@ def ollama_spills():
                 if sz>0 and sz-sv>max(256*1048576.0,0.02*sz): out.add("%s on :%s (%.1f of %.1f GB on GPU)"%(m.get("name") or m.get("model"),u.split(":")[2].split("/")[0],sv/1e9,sz/1e9))
         except Exception: pass
     return out
-def ollama_loaded_mb(u=OLLAMA_PS[0]):
-    try:
-        ms=json.loads(urllib.request.urlopen(urllib.request.Request(u,method="GET"),timeout=3).read()).get("models") or []
-        return sum(float(m.get("size_vram") or 0) for m in ms)/1048576.0
-    except Exception: return 0.0
 def notify_now(name,lane,status,msg):
     """Immediate error ping while the job still runs (always sent)."""
     try:
@@ -944,109 +758,174 @@ def notify_now(name,lane,status,msg):
         threading.Thread(target=_notify_send,args=(name,json.dumps(payload,separators=(",",":")).encode("utf-8")),daemon=True).start()
     except Exception: pass
 def flag(name,lane,status,msg):
+    """Record an error on a running job once per status; it is reported when the job ends."""
     with STATE:
         d=JERR.setdefault(name,{})
-        if status in d: return
+        if status in d: return False
         d[status]=msg
     rlog("ERROR %s %s: %s lane=%s"%(status.upper(),name,msg,lane))
-    if lane=="gpu": blame_event(name,status)
-    if status!="oom": notify_now(name,lane,status,msg); return
-    with STATE: t0=(GJ.get(name) or {}).get("t0")
-    def later():
-        time.sleep(15)
-        with STATE: still=(name in RUN and (GJ.get(name) or {}).get("t0")==t0)
-        if still: notify_now(name,lane,status,msg+" (job still running 15 s later)")
-    threading.Thread(target=later,daemon=True).start()
-def outstanding(exclude=None):
-    """VRAM/RAM (MB) still promised to running measured gpu jobs beyond what they already use."""
-    cur=GPU_SAMPLES[-1] if GPU_SAMPLES else None; m=mem_status()
-    ov=0.0; orr=0.0
-    with STATE: items=[(k,dict(v)) for k,v in GJ.items() if k!=exclude]
-    for k,g in items:
-        if g.get("res") is None: continue
-        used=(cur["used"] if (cur and cur["t"]>=g["t0"]) else g["base_used"])
-        ov+=max(0.0,g["res"][0]-max(0.0,used-g["base_used"]))
-        if m and g.get("base_avail") is not None: orr+=max(0.0,g["res"][1]-max(0.0,g["base_avail"]-m["avail"]))
-        else: orr+=g["res"][1]
-    return ov,orr
-def gpu_admit(name,src,lp,vram,goose,running):
-    """(ok, category, message, kindinfo) for a queued gpu-lane job."""
-    kind,ksrc,ol=job_kind(src)
-    grun=[k for k,v in running.items() if v=="gpu"]
-    solo=name in STATS_MEM.get("solo",[])
-    res=None if kind=="unknown" else kind_reserve(kind)
-    info=(kind,ksrc,ol,res)
-    tag="kind=%s(%s)"%(kind,ksrc)
-    with STATE: alone=[k for k in grun if GJ.get(k,{}).get("alone")]
-    if alone: return False,"alone","%s: waiting for %s, which runs alone (unmeasured kind or OOM requeue)"%(tag,", ".join(alone)),info
-    s=gpu_sample()
-    if s is None:
-        if grun: return False,"unreadable","%s: free VRAM unreadable; waiting for running gpu jobs (%s)"%(tag,", ".join(grun)),info
-        return True,"unreadable","%s: free VRAM unreadable; starting alone without the check"%tag,info
-    free=s["free"]; total=s["total"]
-    if res is None or solo:
-        why="requeued after an OOM, runs alone" if solo else "no measured peak yet, runs alone"
-        if solo and grun: return False,"solo","%s: %s; waiting for %s"%(tag,why,", ".join(grun)),info
-        if not solo and grun:
-            # v5.6.3: an unmeasured job may start beside already-running measured jobs when the usual checks pass
-            why="no measured peak yet, may start beside running measured jobs"
-            recent=[x for x in GPU_SAMPLES[-3:] if time.time()-x["t"]<15]
-            util=(sum(x["util"] for x in recent)/len(recent)) if recent else s["util"]
-            cpus=[x["cpu"] for x in recent if x.get("cpu") is not None]
-            cpu=(sum(cpus)/len(cpus)) if cpus else None
-            if util>=GPU_UTIL_MAX: return False,"busy","%s: %s; GPU busy %.0f%% with %s"%(tag,why,util,", ".join(grun)),info
-            if cpu is not None and cpu>=CPU_BUSY_MAX: return False,"busy","%s: %s; CPU busy %.0f%% with %s"%(tag,why,cpu,", ".join(grun)),info
-            ov,orr=outstanding()
-            need=vram*1024.0+GPU_MARGIN_MB; eff=free-ov
-            if eff<need<=total-ov and goose!="owner":
-                vm2=goose_preempt(name,lp,need+ov,(free,total))
-                if vm2: free=vm2[0]; eff=free-ov
-            if eff<need and need<=total: return False,"vram","%s: %s; needs %.1f+%.1f GB margin, %.1f GB free minus %.1f GB promised to %s = %.1f GB"%(tag,why,vram,GPU_MARGIN_MB/1024,free/1024,ov/1024,", ".join(grun),eff/1024),info
-            return True,"beside","%s: %s; needs %.1f+%.1f GB margin, %.1f GB effective free (%.1f free, %.1f promised to %s)"%(tag,why,vram,GPU_MARGIN_MB/1024,eff/1024,free/1024,ov/1024,", ".join(grun)),info
-        need=vram*1024.0
-        if res is not None: need=max(need,res[0]+GPU_MARGIN_MB)
-        if free<need<=total and goose!="owner":
-            vm2=goose_preempt(name,lp,need,(free,total))
-            if vm2: free=vm2[0]
-        if free<need<=total: return False,"vram","%s: %s; needs %.1f GB, %.1f GB free of %.1f GB"%(tag,why,need/1024,free/1024,total/1024),info
-        return True,"solo","%s: %s; needs %.1f GB, %.1f GB free of %.1f GB%s"%(tag,why,need/1024,free/1024,total/1024," (more than the GPU has; starting anyway)" if need>total else ""),info
-    ov,orr=outstanding()
-    need=res[0]+GPU_MARGIN_MB; eff=free-ov
-    if grun:
-        recent=[x for x in GPU_SAMPLES[-3:] if time.time()-x["t"]<15]
-        util=(sum(x["util"] for x in recent)/len(recent)) if recent else s["util"]
-        cpus=[x["cpu"] for x in recent if x.get("cpu") is not None]
-        cpu=(sum(cpus)/len(cpus)) if cpus else None
-        if util>=GPU_UTIL_MAX: return False,"busy","%s: GPU busy %.0f%% with %s"%(tag,util,", ".join(grun)),info
-        if cpu is not None and cpu>=CPU_BUSY_MAX: return False,"busy","%s: CPU busy %.0f%% with %s"%(tag,cpu,", ".join(grun)),info
-    if eff<need<=total-ov and goose!="owner":
-        vm2=goose_preempt(name,lp,need+ov,(free,total))
-        if vm2: free=vm2[0]; eff=free-ov
-    if eff<need:
-        if grun or need<=total: return False,"vram","%s: reserve %.1f+%.1f GB margin, %.1f GB free minus %.1f GB promised to %s = %.1f GB"%(tag,res[0]/1024,GPU_MARGIN_MB/1024,free/1024,ov/1024,(", ".join(grun) or "nothing"),eff/1024),info
-    m=mem_status(); rtxt=""
-    if m:
-        rneed=res[1]+RAM_MARGIN_MB; reff=m["avail"]-orr
-        rtxt=", RAM need %.1f GB of %.1f GB free"%(rneed/1024,reff/1024)
-        if reff<rneed and grun: return False,"ram","%s: RAM short: needs %.1f GB, %.1f GB free minus %.1f GB promised"%(tag,rneed/1024,m["avail"]/1024,orr/1024),info
-    return True,"fit","%s: reserve %.1f+%.1f GB margin fits %.1f GB effective free (%.1f free, %.1f promised to %s)%s"%(tag,res[0]/1024,GPU_MARGIN_MB/1024,eff/1024,free/1024,ov/1024,(", ".join(grun) or "nothing"),rtxt),info
-def gj_start(name,info,running):
-    kind,ksrc,ol,res=info
-    s=gpu_sample(); m=mem_status(); now=time.time()
-    others=[k for k,v in running.items() if v in ("gpu","resolve")]
-    g={"kind":kind,"src":ksrc,"ollama":ol,"res":res,"t0":now,"base_used":(s["used"] if s else None),"peak_used":(s["used"] if s else None),
-       "base_avail":(m["avail"] if m else None),"min_avail":(m["avail"] if m else None),"solo":not others,
-       "ol_loaded":(ollama_loaded_mb() if ol else 0.0),"prespill":ollama_spills(),"hiload":0,"requeue_run":name in STATS_MEM.get("requeued",{}),
-       "alone":(res is None or name in STATS_MEM.get("solo",[]))}
-    g["measuring"]=res is None   # v5.6.3: an unmeasured job
-    g["disturbed"]=False         # v5.6.3: another gpu/resolve job started or finished during its run
-    with STATE:
-        for k in GJ:
-            GJ[k]["solo"]=False
-            if GJ[k].get("measuring"): GJ[k]["disturbed"]=True
-        GJ[name]=g
+    return True
+def kmax(kind):
+    return 1 if kind=="unknown" else GPU_MAX_WORKERS
+def kstate(kind):
+    """The num_workers record of <kind>, created with the defaults when missing."""
+    with CTRL:
+        k=WS["kinds"].get(kind); fresh=not isinstance(k,dict)
+        if fresh: k={}; WS["kinds"][kind]=k
+        k.setdefault("num_workers",1); k.setdefault("probe_backoff_s",PROBE_BASE_S); k.setdefault("next_probe_at",0.0)
+        k.setdefault("probing",False); k.setdefault("probe_until",0.0)
+        try: n=int(k["num_workers"])
+        except Exception: n=1
+        k["num_workers"]=max(1,min(kmax(kind),n))
+        if fresh: save_wstate()
+        return k
+def gpu_running(kind=None):
+    """[(job, record)] of running gpu jobs, oldest first, without jobs the runner is killing."""
+    with STATE: items=[(k,dict(g)) for k,g in GJ.items() if k not in KILLREQ]
+    if kind is not None: items=[x for x in items if x[1]["kind"]==kind]
+    return sorted(items,key=lambda kg:(kg[1]["t0"],kg[0]))
+def active_kind():
+    r=gpu_running()
+    return r[0][1]["kind"] if r else None
+def util_avg(now):
+    xs=[s["util"] for s in GPU_SAMPLES if s.get("util") is not None and s["t"]>now-UTIL_WINDOW_S]
+    return ((sum(xs)/len(xs)) if xs else None),len(xs)
+def overload_now():
+    """Why the computer looks overloaded right now (no sustain needed), or None. Probes never start while this is set."""
+    if SIG.get("swap_since") is not None: return "system RAM at %.0f%%"%(SIG.get("ram_load") or 0)
+    if SHARED_MB>0 and SIG.get("shared_mb",0)>SHARED_MB: return "%.0f MB shared GPU memory in use by gpu jobs"%SIG["shared_mb"]
+    if SIG.get("ol_new"): return "Ollama spilled: "+"; ".join(SIG["ol_new"])
+    return None
+def probe_ok(kind,k,n,now):
+    """(True, note) when the active kind may probe num_workers + 1 now, else (False, why not)."""
+    if k["num_workers"]>=kmax(kind): return False,("an unknown kind runs one job at a time" if kind=="unknown" else "at the ceiling of %d workers"%kmax(kind))
+    if k.get("probing"): return False,"probe window open for %.0fs more"%max(0.0,float(k.get("probe_until") or 0)-now)
+    if now<float(k.get("next_probe_at") or 0): return False,"next probe in %.0fs (probe backoff %gs)"%(float(k["next_probe_at"])-now,float(k["probe_backoff_s"]))
+    if now<SIG.get("settle_until",0.0): return False,"settling after an overload kill"
+    ov=overload_now()
+    if ov: return False,"overloaded: "+ov
+    if now-CHANGED.get(kind,0.0)<UTIL_WINDOW_S: return False,"waiting %gs after the last start or kill before reading GPU use"%UTIL_WINDOW_S
+    u,c=util_avg(now)
+    if c<UTIL_MIN_SAMPLES: return False,"GPU use unreadable (%d samples in %gs)"%(c,UTIL_WINDOW_S)
+    if u>=UTIL_FULL: return False,"GPU use %.0f%% over %gs is full (>= %g%%)"%(u,UTIL_WINDOW_S,UTIL_FULL)
+    return True,"GPU use %.0f%% over %gs"%(u,UTIL_WINDOW_S)
+def probe_tick(now=None):
+    """Close probe windows that ended with no overload: keep the higher count, reset the backoff."""
+    now=time.time() if now is None else now; done=[]
+    with CTRL:
+        for kind,k in WS["kinds"].items():
+            if isinstance(k,dict) and k.get("probing") and now>=float(k.get("probe_until") or 0):
+                k["probing"]=False; k["probe_until"]=0.0; k["probe_backoff_s"]=PROBE_BASE_S
+                k["next_probe_at"]=min(float(k.get("next_probe_at") or 0),now); done.append((kind,k["num_workers"]))
+        if done: save_wstate()
+    for kind,n in done: rlog("GPU PROBE OK kind=%s: no overload in the %gs window; num_workers stays %d, probe backoff back to %gs lane=gpu"%(kind,PROBE_WINDOW_S,n,PROBE_BASE_S))
+KINDCACHE={}  # job path -> ((mtime_ns, size), time, job_kind result), so a waiting job is not re-read every pass
+ACTIVE={"kind":None}   # the gpu kind admitted last; it stays active while its queued jobs wait
+def job_kind_cached(path):
+    try: st=os.stat(path); ck=(st.st_mtime_ns,st.st_size)
+    except Exception: return job_kind(path)
+    c=KINDCACHE.get(path); now=time.time()
+    if c and c[0]==ck and now-c[1]<300: return c[2]
+    if len(KINDCACHE)>500: KINDCACHE.clear()
+    res=job_kind(path); KINDCACHE[path]=(ck,now,res); return res
+def sticky_waiting(kind):
+    """True while a queued gpu job of <kind> is ready to start: not waiting on a runner-after job that is queued or running."""
+    try: names=[f for f in os.listdir(INBOX) if f.lower().endswith((".py",".ps1"))]
+    except Exception: return False
+    with STATE: busy=set(jbase(k) for k in RUN)
+    queued=set(jbase(f) for f in names)
+    for f in names:
+        pth=os.path.join(INBOX,f)
+        try: h=header(pth)
+        except Exception: continue
+        if h[1]!="gpu": continue
+        if h[4] and (jbase(h[4]) in busy or jbase(h[4]) in queued): continue
+        if job_kind_cached(pth)[0]==kind: return True
+    return False
+def gpu_admit(name,src,lp,vram,goose,now=None):
+    """(ok, category, message, (kind, source, uses_ollama)) for a queued gpu-lane job."""
+    kind,ksrc,ol=job_kind_cached(src)
+    info=(kind,ksrc,ol); tag="kind=%s(%s)"%(kind,ksrc)
+    now=time.time() if now is None else now
+    probe_tick(now)
+    with CTRL:
+        act=active_kind()
+        if act is not None and act!=kind: return False,"kind","%s: waiting; gpu kind %s is active (one gpu kind at a time)"%(tag,act),info
+        last=ACTIVE["kind"]
+        if act is None and last and last!=kind and sticky_waiting(last):
+            return False,"kind","%s: waiting; gpu kind %s is active while its queued jobs wait (one gpu kind at a time)"%(tag,last),info
+        k=kstate(kind); n=len(gpu_running(kind))
+        if n<k["num_workers"]:
+            cat="fit"; msg="%s: %d of num_workers %d running"%(tag,n,k["num_workers"])
+        else:
+            ok,why=probe_ok(kind,k,n,now)
+            if not ok: return False,"full","%s: %d of num_workers %d running; no probe: %s"%(tag,n,k["num_workers"],why),info
+            k["num_workers"]+=1; k["probing"]=True; k["probe_until"]=now+PROBE_WINDOW_S; k["next_probe_at"]=now+float(k["probe_backoff_s"])
+            save_wstate()
+            cat="probe"; msg="%s: PROBE num_workers %d -> %d (%s); probe window %gs, next probe after %gs"%(tag,n,k["num_workers"],why,PROBE_WINDOW_S,float(k["probe_backoff_s"]))
+        ACTIVE["kind"]=kind
+        if act is None:
+            SIG["ol_base"]=set(x for x in ollama_spills() if " on :11434 " in x); SIG["ol_new"]=None; SIG["ol_t"]=0.0
+    if goose!="owner":
+        vm=vram_mb()
+        if vm is not None and vm[0]<vram*1024.0<=vm[1]: goose_preempt(name,lp,vram*1024.0,vm)
+    if cat=="probe": rlog("GPU PROBE %s %s lane=gpu"%(name,msg))
+    return True,cat,msg,info
+def overload(status,msg,now=None,kind=None,gone=None):
+    """React to an overload signal on the active gpu kind (or <kind>). gone: a job of the kind that already ended (OOM crash).
+    Kills the newest running job of the kind when 2 or more run; at one job it only warns. Returns the job it kills, or None."""
+    now=time.time() if now is None else now
+    with CTRL:
+        if now<SIG.get("settle_until",0.0): return None
+        run=gpu_running()
+        kind=kind or (run[0][1]["kind"] if run else None)
+        if kind is None: return None
+        run=[x for x in run if x[1]["kind"]==kind]
+        k=kstate(kind); old=k["num_workers"]; was_probe=bool(k.get("probing")); victim=None
+        if gone: left=len(run)
+        elif len(run)>1:
+            victim=run[-1][0]; left=len(run)-1
+            with STATE: KILLREQ[victim]="overload %s, newest of %d running %s workers"%(status,len(run),kind)
+        else: left=len(run)
+        floor=(victim is None and not gone) or (gone and left==0)
+        k["num_workers"]=max(1,min(old,left))
+        if was_probe: k["probe_backoff_s"]=min(float(k["probe_backoff_s"])*2.0,PROBE_MAX_S)
+        k["next_probe_at"]=now+float(k["probe_backoff_s"]); k["probing"]=False; k["probe_until"]=0.0
+        if victim or gone:
+            CHANGED[kind]=now; SIG["settle_until"]=now+SETTLE_S; SIG["swap_since"]=None; SIG["shared_since"]=None
+        save_wstate()
+        new=k["num_workers"]; bo=float(k["probe_backoff_s"])
+        warn=floor and now-FLOORLOG.get(kind,-1e18)>=FLOOR_WARN_S
+        if warn: FLOORLOG[kind]=now
+    note="%s; num_workers %d -> %d, next probe in %gs%s"%(msg,old,new,bo," (probe failed: backoff doubled)" if was_probe else "")
+    if victim:
+        rlog("GPU OVERLOAD %s kind=%s: %s; killing the newest worker %s and requeueing it lane=gpu"%(status,kind,note,victim))
+        job_log_line(victim,"RUNNER OVERLOAD (%s): %s; this job is the newest worker, so the runner kills it and requeues it"%(status,note))
+    elif gone and not floor:
+        rlog("GPU OVERLOAD %s kind=%s: %s crashed; %s lane=gpu"%(status,kind,gone,note))
+    elif warn:
+        who=gone or (run[0][0] if run else "?")
+        fm="GPU OVERLOAD AT FLOOR kind=%s: one worker (%s) and still overloaded: %s. Not killing it; it runs to the end. Check whether the model or one job alone is too big for the card or RAM (for an Ollama model: its num_ctx or OLLAMA_NUM_PARALLEL)."%(kind,who,msg)
+        rlog(fm+" lane=gpu"); job_log_line(who,fm)
+        notify_now(who,"gpu","overload_floor",fm)
+    return victim
+def gj_start(name,info):
+    kind,ksrc,ol=info
+    now=time.time()
+    g={"kind":kind,"src":ksrc,"ollama":ol,"t0":now,"prespill":(ollama_spills() if ol else set())}
+    with STATE: GJ[name]=g
+    with CTRL: CHANGED[kind]=now
     prespill_warn(name,g)
     return g
+def requeue_take(name):
+    """Count one more requeue of <name>; False when it was requeued REQUEUE_MAX times already."""
+    with CTRL:
+        n=int(WS["requeues"].get(name,0) or 0)
+        if n>=REQUEUE_MAX: return False
+        WS["requeues"][name]=n+1; save_wstate(); return True
+def requeue_clear(name):
+    with CTRL:
+        if WS["requeues"].pop(name,None) is not None: save_wstate()
 def job_log_line(name,text):
     try:
         with open(os.path.join(LOGS,os.path.splitext(name)[0]+".log"),"a",encoding="utf-8") as lf:
@@ -1063,10 +942,6 @@ def prespill_warn(name,g):
         job_log_line(name,"WARNING (runner): "+msg)
         notify_now(name,"gpu","spill_warn",msg)
     except Exception: pass
-# ---- v5.6.5 shared GPU memory spill warning ----
-SHARED_MB=float(os.environ.get("RUNNER_SHARED_SPILL_MB") or 512.0)
-SHARED_S=float(os.environ.get("RUNNER_SHARED_SPILL_S") or 16.0)
-SHARED_LOGGED=[False]
 def shared_gpu_by_pid():
     """{pid: shared GPU memory MB} from the Windows counter GPU Process Memory\\Shared Usage; None when unavailable."""
     fake=os.environ.get("RUNNER_FAKE_SHARED_FILE")
@@ -1112,54 +987,6 @@ def job_tree(name,parents):
         for ch in kids.get(todo.pop(),[]):
             if ch not in seen: seen.add(ch); todo.append(ch)
     return seen
-def shared_spill_check(names,lanes,now=None):
-    """v5.6.5: warn once per gpu-lane job whose process tree holds > SHARED_MB of shared GPU memory for SHARED_S seconds."""
-    if SHARED_MB<=0: return
-    todo=[k for k in names if lanes.get(k,"gpu")=="gpu" and GJ.get(k) and not GJ[k].get("shared_warned")]
-    if not todo: return
-    now=time.time() if now is None else now
-    sh=shared_gpu_by_pid()
-    if sh is None:
-        if not SHARED_LOGGED[0]: SHARED_LOGGED[0]=True; rlog("shared GPU memory check skipped: counter unavailable")
-        return
-    try: parents=process_parents()
-    except Exception: parents={}
-    for k in todo:
-        g=GJ.get(k)
-        if not g: continue
-        mb=sum(v for p,v in sh.items() if p in job_tree(k,parents))
-        if mb<=SHARED_MB:
-            g["shared_since"]=None; continue
-        if g.get("shared_since") is None: g["shared_since"]=now; continue
-        if now-g["shared_since"]<SHARED_S: continue
-        g["shared_warned"]=True
-        msg="GPU job spilling to shared memory (DRAM+CPU): %.0f MB shared GPU memory for %.0fs"%(mb,SHARED_S)
-        rlog("WARNING (runner): %s: %s lane=gpu"%(k,msg))
-        job_log_line(k,"WARNING (runner): "+msg)
-        notify_now(k,"gpu","shared_spill",msg)
-def gpu_job_ended(name,lane):
-    """v5.6.3: a gpu-lane or resolve-lane job ended; running unmeasured jobs no longer count as clean."""
-    if lane not in ("gpu","resolve"): return
-    with STATE:
-        for k,g in GJ.items():
-            if k!=name and g and g.get("measuring"): g["disturbed"]=True
-def gj_end(name,lane,code,why,errs):
-    with STATE: g=GJ.pop(name,None)
-    if not g or g["base_used"] is None or g["kind"]=="unknown": return None
-    d=max(0.0,(g["peak_used"] or 0)-g["base_used"]); r=max(0.0,(g["base_avail"] or 0)-(g["min_avail"] or 0)) if g["base_avail"] is not None else 0.0
-    est=d   # v5.6.1: the job's own increase only; the loaded Ollama model is already counted as used
-    use=bool(g["solo"] and code==0 and not why and not errs)
-    if g.get("measuring"): use=bool(code==0 and not why and not errs and not g.get("disturbed"))   # v5.6.3; v5.6.6: no outside-process condition
-    rec={"t":time.strftime("%Y-%m-%d %H:%M:%S"),"job":name,"vram_mb":round(est),"vram_delta_mb":round(d),"ollama_loaded_at_start_mb":round(g["ol_loaded"]),"ram_mb":round(r),"base_used_mb":round(g["base_used"]),"peak_used_mb":round(g["peak_used"] or 0),"solo":g["solo"],"exit":str(code),"dur_s":round(time.time()-g["t0"],1),"use":use,"errors":sorted(errs)}
-    if g.get("measuring"): rec["unmeasured_run"]=True; rec["disturbed"]=bool(g.get("disturbed"))
-    with STATS_LOCK:
-        k=STATS_MEM["kinds"].setdefault(g["kind"],{"runs":[]}); k.setdefault("runs",[]).append(rec); k["runs"]=k["runs"][-200:]
-    save_stats()
-    if use: fade_bumps(g["kind"],name)
-    res=kind_reserve(g["kind"])
-    check_suspect(g["kind"],name,os.path.join(LOGS,os.path.splitext(name)[0]+".log"))
-    rlog("gpu measure %s kind=%s peak +%.2f GB VRAM (est %.2f GB), +%.2f GB RAM, solo=%s used=%s -> reserve now %s lane=%s"%(name,g["kind"],d/1024,est/1024,r/1024,g["solo"],use,("%.2f GB VRAM / %.2f GB RAM"%(res[0]/1024,res[1]/1024)) if res else "unmeasured",lane))
-    return g
 def process_parents():
     """{pid: parent pid} for all processes."""
     out={}
@@ -1182,61 +1009,77 @@ def process_parents():
                 try: out[int(d)]=int(open("/proc/%s/stat"%d).read().rsplit(")",1)[1].split()[1])
                 except Exception: pass
     return out
-# ---- v5.6.4 measurement expiry ----
-MEASURE_MAX_AGE_S=float(os.environ.get("RUNNER_MEASURE_MAX_AGE_S") or 86400.0)
-def record_time(r):
-    try: return time.mktime(time.strptime(str(r.get("t")),"%Y-%m-%d %H:%M:%S"))
-    except Exception: return None
-def expire_kind(kind):
-    """v5.6.4: if the newest counted clean sample of <kind> is older than MEASURE_MAX_AGE_S, put a reset marker after all records."""
-    if MEASURE_MAX_AGE_S<=0: return
-    changed=False
-    with STATS_LOCK:
-        k=STATS_MEM["kinds"].get(kind)
-        clean=[r for r in counted_runs(k) if r.get("use")] if k else []
-        t=record_time(clean[-1]) if clean else None
-        if t is not None and time.time()-t>MEASURE_MAX_AGE_S:
-            k["reset_after"]=len(k.get("runs",[])); k["expired_t"]=time.strftime("%Y-%m-%d %H:%M:%S"); changed=True
-    if changed:
-        save_stats(); rlog("gpu measure expiry %s: newest clean sample older than %.0f h, kind is unmeasured again"%(kind,MEASURE_MAX_AGE_S/3600))
+def gpu_tick(now=None):
+    """One monitor step: sample GPU use, RAM, shared GPU memory, Ollama spills and job output, then react to overload."""
+    now=time.time() if now is None else now
+    with STATE: names=sorted(GJ.keys()); lanes=dict(RUN)
+    if not names:
+        SIG.update(swap_since=None,shared_since=None,shared_mb=0.0,shared_per={},ol_new=None); probe_tick(now); return None
+    s=gpu_sample(); m=mem_status()
+    if s:
+        s=dict(s); s["t"]=now; GPU_SAMPLES.append(s)
+        GPU_SAMPLES[:]=[x for x in GPU_SAMPLES if x["t"]>now-max(60.0,UTIL_WINDOW_S*2)]
+    if m:
+        SIG["ram_load"]=m["load"]
+        if m["load"]>=SWAP_LOAD:
+            if SIG["swap_since"] is None: SIG["swap_since"]=now
+        else: SIG["swap_since"]=None
+    sh=shared_gpu_by_pid() if SHARED_MB>0 else None
+    if sh is None:
+        SIG["shared_mb"]=0.0; SIG["shared_per"]={}; SIG["shared_since"]=None
+        if SHARED_MB>0 and not SHARED_LOGGED[0]: SHARED_LOGGED[0]=True; rlog("shared GPU memory check skipped: counter unavailable")
+    else:
+        try: parents=process_parents()
+        except Exception: parents={}
+        per={}
+        for k in names:
+            tree=job_tree(k,parents)
+            per[k]=sum(v for p,v in sh.items() if p in tree)
+        tot=sum(per.values()); SIG["shared_mb"]=tot; SIG["shared_per"]=per
+        if tot>SHARED_MB:
+            if SIG["shared_since"] is None: SIG["shared_since"]=now
+        else: SIG["shared_since"]=None
+    if now-SIG.get("ol_t",0.0)>=OL_EVERY_S:
+        SIG["ol_t"]=now
+        sp=set(x for x in ollama_spills() if " on :11434 " in x)
+        new=sorted(sp-set(SIG.get("ol_base") or ()))
+        SIG["ol_new"]=new or None
+    oom=None
+    for k in names:
+        off=LOGOFF.get(k)
+        if off is None: continue
+        try:
+            lp=os.path.join(LOGS,os.path.splitext(k)[0]+".log"); sz=os.path.getsize(lp)
+            if sz>off:
+                with open(lp,"rb") as f: f.seek(max(off,sz-2000000)); t=f.read().decode("utf-8","replace")
+                LOGOFF[k]=sz
+                mm=OOM_RE.search(t)
+                if mm:
+                    msg="out-of-memory text in its output: '%s'"%t[max(0,mm.start()-80):mm.end()+80].replace("\r"," ").replace("\n"," | ").strip()[:240]
+                    flag(k,lanes.get(k,"gpu"),"oom",msg); oom=oom or (k,msg)
+        except Exception: pass
+    ev=None
+    if SIG["swap_since"] is not None and now-SIG["swap_since"]>=SWAP_S:
+        ev=("swap","system RAM at %.0f%% for %gs+ (Windows is swapping)"%(SIG.get("ram_load") or 0,SWAP_S))
+    elif SIG["shared_since"] is not None and now-SIG["shared_since"]>=SHARED_S:
+        top=sorted(SIG["shared_per"].items(),key=lambda kv:-kv[1])
+        ev=("shared_spill","GPU jobs spilling to shared memory (DRAM+CPU): %.0f MB shared GPU memory for %gs+ (%s)"%(SIG["shared_mb"],SHARED_S,", ".join("%s %.0f MB"%kv for kv in top if kv[1]>0)))
+    elif SIG.get("ol_new"):
+        ev=("spill","Ollama spilled to CPU/RAM: %s"%"; ".join(SIG["ol_new"]))
+        SIG["ol_base"]=set(SIG.get("ol_base") or ())|set(SIG["ol_new"]); SIG["ol_new"]=None   # counts once
+    elif oom:
+        ev=("oom","%s in %s"%(oom[1],oom[0]))
+    victim=None
+    if ev:
+        if ev[0]!="oom":
+            for k in names: flag(k,lanes.get(k,"gpu"),ev[0],ev[1])
+        victim=overload(ev[0],ev[1],now)
+    probe_tick(now)
+    return victim
 def gpu_monitor():
-    last_spill=0.0
     while True:
         try:
-            time.sleep(SAMPLE_S)
-            with STATE: names=list(GJ.keys()); lanes=dict(RUN)
-            if not names: continue
-            s=gpu_sample(); m=mem_status(); c=cpu_pct(); now=time.time()
-            if s:
-                s=dict(s); s["t"]=now; s["cpu"]=c; GPU_SAMPLES.append(s); del GPU_SAMPLES[:-10]
-            with STATE:
-                for k in names:
-                    g=GJ.get(k)
-                    if not g: continue
-                    if s and g["peak_used"] is not None: g["peak_used"]=max(g["peak_used"],s["used"])
-                    if m and g["min_avail"] is not None: g["min_avail"]=min(g["min_avail"],m["avail"])
-                    if m: g["hiload"]=(g["hiload"]+1) if m["load"]>=96 else 0
-            shared_spill_check(names,lanes)
-            for k in names:
-                g=GJ.get(k)
-                if g and g["hiload"]>=8: flag(k,lanes.get(k,"gpu"),"swap","system RAM at %.0f%% for 16 s+ while it runs (runaway paging); Windows is swapping"%(m["load"] if m else -1))
-                off=LOGOFF.get(k)
-                if off is not None:
-                    try:
-                        lp=os.path.join(LOGS,os.path.splitext(k)[0]+".log"); sz=os.path.getsize(lp)
-                        if sz>off:
-                            with open(lp,"rb") as f: f.seek(max(off,sz-2000000)); t=f.read().decode("utf-8","replace")
-                            LOGOFF[k]=sz
-                            mm=OOM_RE.search(t)
-                            if mm: flag(k,lanes.get(k,"gpu"),"oom","out-of-memory text in its output: '%s'"%t[max(0,mm.start()-80):mm.end()+80].replace("\r"," ").replace("\n"," | ").strip()[:240])
-                    except Exception: pass
-            if now-last_spill>=10:
-                last_spill=now; sp=ollama_spills()
-                for k in names:
-                    g=GJ.get(k)
-                    if not g: continue
-                    new=sorted(x for x in sp if x not in g["prespill"])
-                    if new: flag(k,lanes.get(k,"gpu"),"spill","Ollama spilled to CPU while it ran: %s"%"; ".join(new))
+            time.sleep(SAMPLE_S); gpu_tick()
         except Exception:
             try: rlog("gpu monitor error "+traceback.format_exc().replace("\n"," | ")[-600:])
             except Exception: pass
@@ -1268,8 +1111,7 @@ def try_reload():
     shutil.copyfile(PREV,SELF)
 def run_job(name,run,lane,to):
     base=os.path.splitext(name)[0]; lp=os.path.join(LOGS,base+".log"); code=-1
-    t0=time.time(); why=None; pref=notify_pref(run); errs={}; kind=None; requeue=False; off0=0; requeue_solo=True; blame=None
-    with STATE: BLAME.pop(name,None)
+    t0=time.time(); why=None; pref=notify_pref(run); errs={}; kind=None; requeue=False; rq_why=""; off0=0
     try:
         with open(lp,"a",encoding="utf-8",errors="replace") as lf:
             lf.write(time.strftime("%H:%M:%S ")+"=== runner %s start %s (timeout %s s) ===\n"%(VER,name,to or "none"))
@@ -1285,9 +1127,12 @@ def run_job(name,run,lane,to):
                 with STATE: RPID[name]=p.pid
                 why=None
                 while p.poll() is None:
-                    time.sleep(3)
+                    time.sleep(1 if name in KILLREQ else 3)
                     if cancel_hit(name): why="cancel file"
                     elif to and time.time()-t0>to: why="timeout %d s"%to
+                    else:
+                        with STATE: kr=KILLREQ.get(name)
+                        if kr: why=kr
                     if why:
                         rc,out=kill_tree(p.pid); lf.write(time.strftime("%H:%M:%S ")+"RUNNER KILLED job tree (%s): taskkill rc %s %s\n"%(why,rc,out)); lf.flush()
                         rlog("killed %s (%s) taskkill rc %s lane=%s"%(name,why,rc,lane))
@@ -1299,43 +1144,22 @@ def run_job(name,run,lane,to):
             except Exception: code=-1; lf.write("RUNNER ERROR %s\n"%traceback.format_exc())
             lf.flush(); LOGOFF.pop(name,None)
             errs=end_checks(name,lp,off0,code)
-            SUSPECT_CTX["job"]=name; SUSPECT_CTX["lp"]=lp
-            if errs and lane=="gpu":
-                with STATE: known=name in BLAME
-                if not known:
-                    for st in sorted(errs): blame_event(name,st)
-            g=gj_end(name,lane,code,why,errs) if lane=="gpu" else None
-            with STATE: GJ.pop(name,None)
-            kind=g["kind"] if g else None
-            blame=None; requeue_solo=True
-            if errs and lane=="gpu":
-                if g is None: kind=job_kind(run)[0]
-                with STATE: blame=BLAME.get(name)
-                if blame is None:
-                    with STATE: blame=BLAME.get(name)
-                if blame is None:
-                    raise_reserve(kind,"%s in %s"%("/".join(sorted(errs)),name))
-                else:
-                    key=(blame["blamed"],blame["bt0"])
-                    with STATE: already=key in BLAMED_RUNS
-                    if already:
-                        rlog("GPU BLAME %s: %s already took the bump for this run; no second bump lane=gpu"%(name,blame["blamed"]))
-                    else:
-                        with STATE: BLAMED_RUNS[key]=time.time()
-                        raise_reserve(blame["bkind"] or kind,"%s in %s; blamed %s (%s)"%("/".join(sorted(errs)),name,blame["blamed"],blame["why"]))
-                    requeue_solo=blame["newest_self"]
-                if g and g.get("requeue_run"):
-                    with STATS_LOCK: STATS_MEM["requeued"].pop(name,None); STATS_MEM["solo"]=[x for x in STATS_MEM["solo"] if x!=name]
-                    save_stats()
-                elif "oom" in errs and code!=0 and not why: requeue=True
-            elif lane=="gpu" and g and g.get("requeue_run"):
-                with STATS_LOCK: STATS_MEM["requeued"].pop(name,None); STATS_MEM["solo"]=[x for x in STATS_MEM["solo"] if x!=name]
-                save_stats()
+            with STATE: g=GJ.pop(name,None); killed=KILLREQ.pop(name,None)
+            if lane=="gpu":
+                kind=g["kind"] if g else job_kind(run)[0]
+                if killed and why==killed:
+                    requeue=True; rq_why="killed as the newest worker on an overload"
+                elif "oom" in errs and code!=0 and not why:
+                    overload("oom",errs["oom"],kind=kind,gone=name)
+                    requeue=True; rq_why="crashed with an out-of-memory error"
+                elif code==0: requeue_clear(name)
+                if requeue and not requeue_take(name):
+                    requeue=False
+                    lf.write(time.strftime("%H:%M:%S ")+"ERROR (runner): %s, but not requeued: it was requeued %d times already (RUNNER_GPU_REQUEUE_MAX)\n"%(rq_why,REQUEUE_MAX))
+                    rlog("not requeued %s: %s, requeue cap %d reached lane=%s"%(name,rq_why,REQUEUE_MAX,lane))
             for k in sorted(errs):
                 lf.write(time.strftime("%H:%M:%S ")+"ERROR (runner): %s: %s\n"%(k.upper(),errs[k]))
-            if blame is not None:
-                lf.write(time.strftime("%H:%M:%S ")+"ERROR (runner): BLAME: %s\n"%blame["why"])
-            if requeue: lf.write(time.strftime("%H:%M:%S ")+("ERROR (runner): requeued once to run alone with no other gpu job\n" if requeue_solo else "ERROR (runner): requeued once to run normally (not alone), because the gpu job admitted last, %s, is blamed\n"%blame["blamed"]))
+            if requeue: lf.write(time.strftime("%H:%M:%S ")+"REQUEUED (runner): %s; it waits at the front of the inbox\n"%rq_why)
             lf.write(time.strftime("%H:%M:%S ")+"EXIT CODE %s\n"%code)
         dst=os.path.join(DONE,name)
         if os.path.exists(dst): os.remove(dst)
@@ -1344,16 +1168,14 @@ def run_job(name,run,lane,to):
             iq=os.path.join(INBOX,name)
             if not os.path.exists(iq):
                 shutil.copyfile(dst,iq); os.utime(iq,(t0-3600,t0-3600))
-                with STATS_LOCK:
-                    STATS_MEM["requeued"][name]=time.strftime("%Y-%m-%d %H:%M:%S")
-                    if requeue_solo and name not in STATS_MEM["solo"]: STATS_MEM["solo"].append(name)
-                save_stats(); rlog("requeued %s once after OOM; it runs %s lane=%s"%(name,"alone" if requeue_solo else "normally (not alone), newer job %s is blamed"%blame["blamed"],lane))
+                rlog("requeued %s (%s) lane=%s"%(name,rq_why,lane))
+            else: requeue=False
     except Exception: rlog("run_job error %s: %s"%(name,traceback.format_exc().replace("\n"," | ")))
     finally:
-        gpu_job_ended(name,lane)
         rlog("done %s exit %s lane=%s"%(name,code,lane))
         if errs: rlog("job %s ended with runner errors: %s lane=%s"%(name,", ".join(sorted(errs)),lane))
-        notify(name,lane,code,why,time.time()-t0,lp,pref,errs,kind)
+        if requeue: rlog("notify %s: skipped, the job was requeued"%name)
+        else: notify(name,lane,code,why,time.time()-t0,lp,pref,errs,kind)
         free_lock(name)
         with STATE: RUN.pop(name,None); RPID.pop(name,None); GOOSE_OWN.discard(name)
 WAITLOG={}
@@ -1361,7 +1183,7 @@ ADMITMSG={}
 def schedule():
     now=time.time()
     jobs=sorted([f for f in os.listdir(INBOX) if f.lower().endswith((".py",".ps1")) and now-os.path.getmtime(os.path.join(INBOX,f))>2],key=lambda f:os.path.getmtime(os.path.join(INBOX,f)))
-    ahead=0; gpu_blocked=False
+    ahead=0
     for name in jobs:
         src=os.path.join(INBOX,name); run=os.path.join(RUNNING,name); base=os.path.splitext(name)[0]; lp=os.path.join(LOGS,base+".log")
         if not os.path.exists(src): continue
@@ -1419,38 +1241,24 @@ def schedule():
                 t0=HOLD0.pop(name); WAITLOG.pop(name+"|goose",None)
                 with open(lp,"a",encoding="utf-8") as lf: lf.write(time.strftime("%H:%M:%S ")+"HOLD released: Goose is done; held %.1f min\n"%((now-t0)/60))
                 rlog("%s released after %.1f min held for Goose lane=%s"%(name,(now-t0)/60,lane))
-            if lane=="resolve" and running:
-                with STATE: unm=[k for k,v in running.items() if v=="gpu" and (GJ.get(k) or {}).get("measuring")]
-                if unm:
-                    if WAITLOG.get(name+"|unm",0)+60<now: WAITLOG[name+"|unm"]=now; rlog("%s waiting: unmeasured gpu job %s runs, no new gpu or resolve job starts meanwhile lane=resolve"%(name,", ".join(unm)))
-                    ahead+=1; continue
             if lane=="resolve" and heavy!="no" and goose!="owner":
                 vm=vram_mb()
                 if vm is not None and vm[0]<vram*1024.0<=vm[1]: goose_preempt(name,lp,vram*1024.0,vm)
             if lane=="gpu":
-                if gpu_blocked: ahead+=1; continue
-                ok,cat,msg,ginfo=gpu_admit(name,src,lp,vram,goose,running)
+                ok,cat,msg,ginfo=gpu_admit(name,src,lp,vram,goose)
                 if not ok:
-                    ahead+=1; w0=GWAIT.setdefault(name,now)
-                    if name in STATS_MEM.get("solo",[]) or now-w0>=GPU_STARVE_S:
-                        gpu_blocked=True
-                        if now-w0>=GPU_STARVE_S: msg+="; waited %.0f min, so no later gpu job starts until this one does"%((now-w0)/60)
+                    ahead+=1
                     lw=WAITLOG.get(name+"|gw",(0,""))
                     if lw[1]!=cat or lw[0]+60<now: WAITLOG[name+"|gw"]=(now,cat); rlog("GPU WAIT %s %s lane=gpu"%(name,msg))
                     continue
-                GWAIT.pop(name,None); WAITLOG.pop(name+"|gw",None)
+                WAITLOG.pop(name+"|gw",None)
                 ADMITMSG[name]="GPU ADMIT "+msg
         if os.path.exists(run): os.remove(run)
         shutil.move(src,run)
         if lock: take_lock(lock,name)
         if lane=="gpu":
-            g=gj_start(name,ginfo,running)
-            rlog("GPU ADMIT %s %s solo=%s lane=gpu"%(name,msg,g["solo"]))
-        elif lane=="resolve":
-            with STATE:
-                for k in GJ:
-                    GJ[k]["solo"]=False
-                    if GJ[k].get("measuring"): GJ[k]["disturbed"]=True
+            gj_start(name,ginfo)
+            rlog("GPU ADMIT %s %s lane=gpu"%(name,msg))
         with STATE:
             RUN[name]=lane
             if goose=="owner": GOOSE_OWN.add(name)
@@ -1461,7 +1269,7 @@ def schedule():
         threading.Thread(target=run_job,args=(name,run,lane,to),daemon=False).start()
         WAITLOG.pop(name,None)
 threading.Thread(target=gpu_monitor,daemon=True).start()
-rlog("gpu admission on: %s, margin %.1f GB VRAM / %.1f GB RAM, starve bound %g s, stats %s (%d kinds measured)"%(("count cap %d gpu jobs (RUNNER_GPU_MAX)"%LANE_LIMITS["gpu"]) if LANE_LIMITS["gpu"] else "no count cap on gpu jobs",GPU_MARGIN_MB/1024,RAM_MARGIN_MB/1024,GPU_STARVE_S,STATS,len(STATS_MEM["kinds"])))
+rlog("gpu lane %s: per-kind adaptive num_workers (start 1, ceiling %d, probe +1 when GPU use < %g%% over %gs and no overload, probe window %gs, backoff %gs doubling to %gs; overload = shared GPU memory > %g MB for %gs, RAM >= %g%% for %gs, a new Ollama spill on 11434, or CUDA OOM; kill newest and requeue, at most %d requeues per job); state %s (%d kinds)"%(VER,GPU_MAX_WORKERS,UTIL_FULL,UTIL_WINDOW_S,PROBE_WINDOW_S,PROBE_BASE_S,PROBE_MAX_S,SHARED_MB,SHARED_S,SWAP_LOAD,SWAP_S,REQUEUE_MAX,WSTATE,len(WS["kinds"])))
 last_hb=0
 while True:
     try:
