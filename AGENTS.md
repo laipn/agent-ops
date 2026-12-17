@@ -243,6 +243,16 @@ for batch in []:                       # replace with the job's own batches of i
 sys.exit(0)
 ```
 
+### Measurement FAQ
+
+**What if a model load overlaps an unmeasured job's run, and the job records the model's memory as its own?**
+
+The load can come from a load job or another application.
+
+- A concurrent load can only overestimate the kind's memory need, never underestimate it. An overestimate cannot cause an out-of-memory error. At worst, the runner schedules fewer jobs in parallel for a while.
+- The [overestimate reset](#overestimate-reset) corrects it. Once two or more gpu-lane jobs run together, and the sum of their raw estimates stays above twice the card's used memory for 60s, the runner marks all running kinds unmeasured, so they are measured again one at a time.
+- In normal use, submitting the worker jobs after the model is loaded already avoids the overlap (step 2 of [Load jobs and worker jobs](#load-jobs-and-worker-jobs)). The worst case is temporary caution that corrects itself, so the runner adds no wait for the model to be ready and no model-server hooks.
+
 ### Fixed in v5.6.1: the model size counted twice
 
 Before v5.6.1, `gj_end` in `runner/job_runner.py` added the size of the Ollama model loaded on port 11434 at the job's start to the recorded increase of any job the runner flagged as using Ollama. The addition was meant to make a warm run count like a cold load.
