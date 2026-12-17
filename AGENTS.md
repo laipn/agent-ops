@@ -249,6 +249,17 @@ for batch in []:                       # replace with the job's own batches of i
 sys.exit(0)
 ```
 
+### Choosing and shaping jobs for the runner
+
+The runner works best for repeatable, batchable background work split into many small-to-medium jobs.
+
+- **Prefer many short workers, about 1m to 30m each, over one multi-hour job.** The runner adds parallelism across jobs, not inside one job. Short jobs also keep unmeasured runs and 24-hour re-measurements brief, because nothing new starts while an unmeasured job runs. They let runner reloads swap in at natural idle gaps, and they keep retries after an out-of-memory error or exit 75 cheap.
+- **Keep memory use consistent within a kind.** A reservation comes from the 95th percentile of the kind's clean peaks. Mixing light and heavy jobs under one kind tag over-reserves for the light ones and can trip the suspect flag. Put settings that change memory use into the kind tag, for example `vision:p4` versus `vision:p8`. Do not reuse a measured kind tag for unrelated one-off jobs.
+- **Split shared-model work into one load job plus many parallel workers.** Use `# runner-role: load` to hold the model's memory once, and `# runner-role: worker` for the batch jobs, so each worker reserves only its own working memory (see [Load jobs and worker jobs](#load-jobs-and-worker-jobs)).
+- **Make jobs safe to retry.** The runner requeues a job that crashes with an out-of-memory error once. A worker exits 75 when its model is not loaded, and a job held for the other local model server for 6h ends with exit 75 before it starts. A retried or resubmitted job should skip units it already finished, and it should write outputs without corrupting partial work.
+- **Do not use the runner for interactive or low-latency tasks.** Jobs run hidden at Idle priority, queue behind earlier work, and wait while the computer's owner plays a game or while the other local model server is active.
+- **Avoid multi-hour single gpu-lane jobs when the work can be chunked.** An unmeasured job that runs for 4 hours blocks every new gpu-lane start for those 4 hours. A long job also delays runner reloads and loses much of its progress if it is interrupted.
+
 ### Measurement FAQ
 
 **What if a model load overlaps an unmeasured job's run, and the job records the model's memory as its own?**
