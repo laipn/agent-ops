@@ -3,10 +3,10 @@
 Agent-operations rules, kept next to the code they govern.
 
 - `AGENTS.md`: the rules for working on the computer and the shared box. Each rule is marked as policy or as enforced by code. It also holds the policy for logging section use in large docs.
-- `runner/job_runner.py`: the hidden job runner (v5.6.3) that runs computer jobs.
+- `runner/job_runner.py`: the hidden job runner (v5.6.4) that runs computer jobs.
 - `runner/templates/bp_unpack.py`: unpacks and verifies a staged zip.
 - `runner/templates/bp_push.py`: skeleton of a push job that pushes serially and fast-forward only.
-- `runner/tests/`: dry-run tests for the gpu-lane admission of runner v5.6.0 (no count cap, the 95% busy gate, blame on the job admitted last, and suspect kinds), and of measuring unmeasured kinds beside running jobs in v5.6.3 (`test_gpu_v563.py`). They use fake graphics memory and need only the standard library: `python runner/tests/test_gpu_cap.py`.
+- `runner/tests/`: dry-run tests for the gpu-lane admission of runner v5.6.0 (no count cap, the 95% busy gate, blame on the job admitted last, and suspect kinds), and of measuring unmeasured kinds beside running jobs in v5.6.3, and of the stale-estimate reset and expiry in v5.6.4 (`test_gpu_v563.py`). They use fake graphics memory and need only the standard library: `python runner/tests/test_gpu_cap.py`.
 
 ## Local config
 

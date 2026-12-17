@@ -1,4 +1,12 @@
-# Hidden lane-based job runner v5.6.3.
+# Hidden lane-based job runner v5.6.4.
+# v5.6.4: STALE-ESTIMATE RESET AND EXPIRY (replaces the whole-card overestimate ratio reset).
+#    BLOCKED RESET: when a queued gpu-lane job is blocked by the VRAM reservation check and GPU compute use stays below
+#    RUNNER_STALE_UTIL_PCT (50) for RUNNER_STALE_BLOCKED_S (60) seconds, the kinds of the running gpu jobs and of the blocked
+#    queued jobs get a reset marker ("reset_after"), so earlier samples stop counting and the kinds are measured again. A kind
+#    force-reset within the last RUNNER_FORCE_RESET_COOLDOWN_S (3600) seconds is skipped, so a genuinely large job does not loop.
+#    Logged as "STALE RESET: gpu util <u>% < <50>% while queued job blocked on VRAM for <60>s, kinds reset: ...".
+#    EXPIRY: a kind whose newest clean sample (after its reset marker) is older than RUNNER_MEASURE_MAX_AGE_S (86400, 24 h) is
+#    treated as unmeasured; 0 disables the expiry.
 # Design: expands the simple manual check of graphics memory before and after starting an application, where the difference is what it needs.
 #    The runner automates that check. It records each job's peak rise over the card's level at the job's start, counts only clean runs
 #    in which nothing else started or stopped, and resets estimates that drift too high.
@@ -13,11 +21,6 @@
 #    using the GPU (nvidia-smi --query-compute-apps, plus the C and G processes nvidia-smi lists) at the start and re-checks every
 #    sample. A new pid that is not in any runner job's process tree marks the run unclean ("outside GPU process <name/pid>"). Without
 #    nvidia-smi the pid check is skipped and logged.
-#    OVERESTIMATE RESET: while 2 or more gpu jobs run, the monitor compares the sum of their raw estimates (p95 of clean samples,
-#    without margin, bumps or the 256 MB floor) with the card's used memory. If the sum stays above RUNNER_OVERESTIMATE_RATIO (2)
-#    times the used memory for RUNNER_OVERESTIMATE_S (60) seconds, every running job's kind gets a reset marker ("reset_after", the
-#    number of records at that moment). Records stay, but only records after the marker count, so those kinds are unmeasured again
-#    and get re-measured under the unmeasured rule. Logged as "OVERESTIMATE RESET: sum <x> MB vs used <y> MB, kinds reset: ...".
 # --- v5.6.2 notes below ---
 # v5.6.2: LOAD JOBS AND WORKER JOBS.
 #    ROLE TAG: "# runner-role: load" or "# runner-role: worker" in a gpu-lane job's first 30 lines. The runner keys that job's stats and
@@ -197,7 +200,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v5.6.3"
+VER="v5.6.4"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -794,6 +797,7 @@ def counted_runs(k):
     return k.get("runs",[])[int(k.get("reset_after",0)):]
 def kind_reserve(kind):
     """(vram_mb, ram_mb) to reserve for a kind: p95 of its last 20 clean solo runs plus its error bump; None when unmeasured."""
+    expire_kind(kind)
     with STATS_LOCK:
         k=STATS_MEM["kinds"].get(kind)
         if not k: return None
@@ -1145,44 +1149,62 @@ def outside_check(names,start=None):
             reason="outside GPU process %s"%", ".join("%s/%d"%(gp[p],p) for p in bad)
             with STATE: g["outside"]=reason
             rlog("gpu measure %s: run will not count, %s"%(k,reason))
-# ---- v5.6.3 overestimate reset ----
-OVER_RATIO=float(os.environ.get("RUNNER_OVERESTIMATE_RATIO") or 2.0)
-OVER_S=float(os.environ.get("RUNNER_OVERESTIMATE_S") or 60.0)
-OVER_SINCE=[None]
-def raw_estimate(kind):
-    """p95 of a kind's last 20 clean samples, without margin, bumps or floor; None when unmeasured."""
+# ---- v5.6.4 stale-estimate reset and expiry ----
+STALE_UTIL=float(os.environ.get("RUNNER_STALE_UTIL_PCT") or 50.0)
+STALE_S=float(os.environ.get("RUNNER_STALE_BLOCKED_S") or 60.0)
+FORCE_COOLDOWN_S=float(os.environ.get("RUNNER_FORCE_RESET_COOLDOWN_S") or 3600.0)
+MEASURE_MAX_AGE_S=float(os.environ.get("RUNNER_MEASURE_MAX_AGE_S") or 86400.0)
+STALE_SINCE=[None]
+VRAM_BLOCKED={}   # queued gpu job -> kind, for jobs the last schedule pass blocked on the VRAM reservation check
+def record_time(r):
+    try: return time.mktime(time.strptime(str(r.get("t")),"%Y-%m-%d %H:%M:%S"))
+    except Exception: return None
+def expire_kind(kind):
+    """v5.6.4: if the newest counted clean sample of <kind> is older than MEASURE_MAX_AGE_S, put a reset marker after all records."""
+    if MEASURE_MAX_AGE_S<=0: return
+    changed=False
     with STATS_LOCK:
         k=STATS_MEM["kinds"].get(kind)
-        runs=[r for r in counted_runs(k) if r.get("use")][-20:] if k else []
-    return p95([rec_vram(r) for r in runs]) if runs else None
-def overestimate_check(names,s,now=None):
-    """Reset the kinds of all running gpu jobs when their raw estimates sum to over OVER_RATIO times the used memory for OVER_S."""
+        clean=[r for r in counted_runs(k) if r.get("use")] if k else []
+        t=record_time(clean[-1]) if clean else None
+        if t is not None and time.time()-t>MEASURE_MAX_AGE_S:
+            k["reset_after"]=len(k.get("runs",[])); k["expired_t"]=time.strftime("%Y-%m-%d %H:%M:%S"); changed=True
+    if changed:
+        save_stats(); rlog("gpu measure expiry %s: newest clean sample older than %.0f h, kind is unmeasured again"%(kind,MEASURE_MAX_AGE_S/3600))
+def reset_kind(kind,why):
+    k=STATS_MEM["kinds"].setdefault(kind,{"runs":[]})
+    k["reset_after"]=len(k.get("runs",[])); k["reset_t"]=time.strftime("%Y-%m-%d %H:%M:%S")
+    if why=="force": k["last_force_reset"]=time.time()
+def in_cooldown(kind,now):
+    k=STATS_MEM["kinds"].get(kind) or {}
+    lf=k.get("last_force_reset")
+    return lf is not None and now-float(lf)<FORCE_COOLDOWN_S
+def stale_check(s,now=None):
+    """v5.6.4: reset stale kinds when a queued gpu job is blocked on VRAM while GPU use stays low for STALE_S."""
     now=time.time() if now is None else now
-    with STATE: kinds=[GJ[k]["kind"] for k in names if GJ.get(k)]
-    if len(kinds)<2 or not s:
-        OVER_SINCE[0]=None; return
-    total=sum(e for e in (raw_estimate(k) for k in kinds) if e is not None)
-    used=float(s["used"])
-    if total<=OVER_RATIO*used:
-        OVER_SINCE[0]=None; return
-    if OVER_SINCE[0] is None: OVER_SINCE[0]=now; return
-    if now-OVER_SINCE[0]<OVER_S: return
-    OVER_SINCE[0]=None
-    reset=[]
+    blocked=dict(VRAM_BLOCKED)
+    util=s.get("util") if s else None
+    if not blocked or util is None or util>=STALE_UTIL:
+        STALE_SINCE[0]=None; return
+    with STATE: running_kinds=[g["kind"] for g in GJ.values() if g]
+    cands=[k for k in running_kinds+list(blocked.values()) if k and k!="unknown"]
+    eligible=sorted(set(k for k in cands if not in_cooldown(k,now)))
+    if not eligible:
+        STALE_SINCE[0]=None; return
+    if STALE_SINCE[0] is None: STALE_SINCE[0]=now; return
+    if now-STALE_SINCE[0]<STALE_S: return
+    STALE_SINCE[0]=None
     with STATS_LOCK:
-        for kind in sorted(set(kinds)):
-            if kind=="unknown": continue
-            k=STATS_MEM["kinds"].setdefault(kind,{"runs":[]})
-            k["reset_after"]=len(k.get("runs",[])); k["reset_t"]=time.strftime("%Y-%m-%d %H:%M:%S"); reset.append(kind)
+        for kind in eligible: reset_kind(kind,"force")
     save_stats()
     started=[]
     with STATE:
         for n,g in GJ.items():
-            if g and g["kind"] in reset and not g.get("measuring"):
+            if g and g["kind"] in eligible and not g.get("measuring"):
                 g["measuring"]=True; g["alone"]=True; g["disturbed"]=False; g["outside"]=None
                 started.append(n)
     for n in started: outside_check([],start=n)
-    rlog("OVERESTIMATE RESET: sum %.0f MB vs used %.0f MB, kinds reset: %s"%(total,used,", ".join(reset)))
+    rlog("STALE RESET: gpu util %.0f%% < %.0f%% while queued job blocked on VRAM for %.0fs, kinds reset: %s"%(util,STALE_UTIL,STALE_S,", ".join(eligible)))
 def gpu_monitor():
     last_spill=0.0
     while True:
@@ -1201,7 +1223,7 @@ def gpu_monitor():
                     if m and g["min_avail"] is not None: g["min_avail"]=min(g["min_avail"],m["avail"])
                     if m: g["hiload"]=(g["hiload"]+1) if m["load"]>=96 else 0
             outside_check(names)
-            overestimate_check(names,s)
+            stale_check(s)
             for k in names:
                 g=GJ.get(k)
                 if g and g["hiload"]>=8: flag(k,lanes.get(k,"gpu"),"swap","system RAM at %.0f%% for 16 s+ while it runs (runaway paging); Windows is swapping"%(m["load"] if m else -1))
@@ -1347,6 +1369,7 @@ def schedule():
     now=time.time()
     jobs=sorted([f for f in os.listdir(INBOX) if f.lower().endswith((".py",".ps1")) and now-os.path.getmtime(os.path.join(INBOX,f))>2],key=lambda f:os.path.getmtime(os.path.join(INBOX,f)))
     ahead=0; gpu_blocked=False
+    VRAM_BLOCKED.clear()
     for name in jobs:
         src=os.path.join(INBOX,name); run=os.path.join(RUNNING,name); base=os.path.splitext(name)[0]; lp=os.path.join(LOGS,base+".log")
         if not os.path.exists(src): continue
@@ -1416,6 +1439,7 @@ def schedule():
                 if gpu_blocked: ahead+=1; continue
                 ok,cat,msg,ginfo=gpu_admit(name,src,lp,vram,goose,running)
                 if not ok:
+                    if cat=="vram": VRAM_BLOCKED[name]=ginfo[0]
                     ahead+=1; w0=GWAIT.setdefault(name,now)
                     if name in STATS_MEM.get("solo",[]) or now-w0>=GPU_STARVE_S:
                         gpu_blocked=True

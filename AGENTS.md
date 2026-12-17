@@ -64,7 +64,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics-card admission and model jobs
 
-The runner (`runner/job_runner.py`, v5.6.3) decides how many gpu-lane jobs run together from measured graphics memory.
+The runner (`runner/job_runner.py`, v5.6.4) decides how many gpu-lane jobs run together from measured graphics memory.
 
 The design builds on a simple manual check: compare graphics-memory use before and after starting an application, and the difference is what it needs. The runner does this check by itself. It records each job's peak rise over the card's level at the job's start, counts only clean runs in which nothing else started or stopped, and resets estimates that drift too high.
 
@@ -105,11 +105,17 @@ A kind is unmeasured until it has one clean run.
 
 For a measured kind, the reservation is the 95th percentile of its last 20 clean runs, plus any error bump (see [Errors, blame, and bumps](#errors-blame-and-bumps)). Since v5.6.2, each record counts with the job's own increase, `vram_delta_mb`, when the record stores it, and with `vram_mb` otherwise. The graphics-memory reservation is at least 256 megabytes (MB).
 
-### Overestimate reset
+### Stale-estimate reset and expiry
 
-Since v5.6.3, the runner corrects estimates that are too high, for example after another application loaded a model during a measured run. While 2 or more gpu-lane jobs run, it compares the sum of their raw estimates (p95 of clean samples, without margin, bumps, or floor) with the card's used memory.
+Since v5.6.4, the runner measures a kind again when an estimate that is too high holds queued jobs back, and when a measurement gets old. An estimate can be too high, for example, after another application loaded a model during a measured run.
 
-If the sum stays above 2 times the used memory for 60s, it marks the kinds of all running gpu-lane jobs unmeasured, keeping their records behind a reset marker so earlier samples stop counting. Those kinds are then measured again under the unmeasured rules.
+The blocked reset works as follows. The runner watches for a queued gpu-lane job that the graphics-memory reservation check holds back. A job held back for another reason does not count, such as the busy gate, a running unmeasured job, short system memory, or a hold for the other local model server. If such a job stays blocked while graphics-card compute use stays below `RUNNER_STALE_UTIL_PCT` (50%) for `RUNNER_STALE_BLOCKED_S` (60s), the runner resets the kinds of the running gpu-lane jobs and of the blocked queued jobs.
+
+A reset puts a reset marker on the kind. The records stay in `gpu_kind_stats.json` behind the marker, but earlier samples stop counting, so the kind is unmeasured again. The runner logs `STALE RESET: gpu util <u>% < <50>% while queued job blocked on VRAM for <60>s, kinds reset: ...`. The 60s timer starts over whenever the condition clears.
+
+A kind that the blocked reset already reset in the last `RUNNER_FORCE_RESET_COOLDOWN_S` (3600s, 1 hour) is skipped. A genuinely large job, which does not fit beside the running jobs, is thus measured again once and does not loop.
+
+The expiry works as follows. A kind whose newest clean sample, after any reset marker, is older than `RUNNER_MEASURE_MAX_AGE_S` (86400s, 24 hours) becomes unmeasured. The runner puts a reset marker after its records, so the old samples do not count in the next reservation. A value of 0 turns the expiry off.
 
 ### When a gpu-lane job starts
 
@@ -250,8 +256,10 @@ sys.exit(0)
 The load can come from a load job or another application.
 
 - A concurrent load can only overestimate the kind's memory need, never underestimate it. An overestimate cannot cause an out-of-memory error. At worst, the runner schedules fewer jobs in parallel for a while.
-- The [overestimate reset](#overestimate-reset) corrects it. Once two or more gpu-lane jobs run together, and the sum of their raw estimates stays above twice the card's used memory for 60s, the runner marks all running kinds unmeasured, so they are measured again one at a time.
+- If an inflated estimate holds queued jobs back while graphics-card compute use stays below 50% for 60s, the [stale-estimate reset](#stale-estimate-reset-and-expiry) marks the running and blocked kinds unmeasured, so they are measured again cleanly. A 1-hour cooldown per kind keeps a genuinely large job from looping.
+- Measurements also expire after 24 hours, so a stale estimate refreshes on its own even when no queue is blocked.
 - In normal use, submitting the worker jobs after the model is loaded already avoids the overlap (step 2 of [Load jobs and worker jobs](#load-jobs-and-worker-jobs)). The worst case is temporary caution that corrects itself, so the runner adds no wait for the model to be ready and no model-server hooks.
+- To reset a kind at once, clear its entry in `gpu_kind_stats.json` while the runner is stopped.
 
 ### Fixed in v5.6.1: the model size counted twice
 
