@@ -152,13 +152,7 @@ The runner flags a gpu-lane job as using Ollama when its script mentions `ollama
 
 ### Load jobs and worker jobs
 
-The load job watches the model like this:
-
-- It polls Ollama `GET /api/ps` on port 11434 every few seconds. An `expires_at` that moved forward since the last poll means a worker job used the model.
-- While the model is in use, it re-sends the short `keep_alive`, so the model never expires in the middle of a wave.
-- After a set idle time with no use, for example 2m, it unloads the model with `keep_alive: 0` and exits 0. A startup grace period comes first, so the worker jobs have time to start.
-- The model therefore stays loaded exactly as long as worker jobs use it, with no gap where it expires early.
-- If the load job dies, the short `keep_alive` lets the model expire soon after. Worker jobs then exit 75, as in step 3.
+A load job loads the model into Ollama with a `keep_alive` window, for example `"10m"`, and exits 0 right away, within a few seconds. It does not stay running to watch the worker jobs. Ollama keeps the model loaded until the `keep_alive` window passes with no request.
 
 The role tags and exit code 75 are conventions for how jobs are written. The runner applies the role to the stats key, but it does not check that a job follows its role.
 
@@ -166,17 +160,20 @@ Exit 75 has two uses: a worker job whose model is missing exits 75, and the runn
 
 Follow this sequence for model work on Ollama:
 
-1. Submit a load job with `# runner-role: load` in its first 30 lines. It loads the model with a short `keep_alive` (time to live), then stays running and keeps the model loaded until it sees that no worker job uses the model. Its measurement captures the model's size under its own key, so the model size is never counted twice. While it runs, the load job holds the model's memory as its own reservation, which is the correct accounting.
-2. Once the model is loaded, submit the worker jobs with `# runner-role: worker` in their first 30 lines. Do not chain them with `# runner-after:` on the load job, because the load job ends only after the worker jobs are done.
+1. Submit a load job with `# runner-role: load` in its first 30 lines. It loads the model into Ollama with a `keep_alive` window, for example `"10m"`, and exits 0 right away, within a few seconds. Its measurement captures the model's size under its own key, so the model size is never counted twice.
+2. Once the load job has exited 0, submit the worker jobs with `# runner-role: worker` in their first 30 lines. A worker job can also name the load job in `# runner-after:`, because the load job exits 0 as soon as the model is loaded.
    - The worker jobs use the model the load job loaded and never load it themselves.
    - Each worker job has its own kind, or the same kind with its distinct role, so its measurements stay separate from the load job.
-   - Every request a worker job sends to Ollama includes the same short `keep_alive` as the load job. Each request resets the model's `expires_at`, so the worker job's use shows up, and Ollama's default keep-alive does not override the short one.
-   - Before each batch, a worker job checks that its model is loaded.
+   - Before each batch, a worker job checks Ollama `GET /api/ps` to see that its model is loaded.
+   - Every request a worker job sends to Ollama includes the same `keep_alive` as the load job, for example `"10m"`. Each request restarts the idle timer, so active work keeps the model loaded.
+   - When the batch finishes, Ollama unloads the model after the `keep_alive` window passes with no request. To free the graphics memory at once, submit a small unload job at the end that sends `keep_alive: 0` for the model.
 3. A worker job that finds its model not loaded exits with code 75 and does nothing else. The runner never uses a run with a non-zero exit as a measurement, and reports it as failed. A no-op run therefore cannot shrink the kind's reservation to a tiny value, and the skip is never silent.
 4. When worker jobs fail with code 75, run the load job again, then resubmit those worker jobs, so their work is not lost.
 5. Submit the worker jobs together. The runner's admission decides how many of them run in parallel, from their measured reservations.
 
-Since v5.6.3, a new worker kind gets measured without a deadlock. On the first wave, the new load job runs alone and is measured. The new worker waits while that unmeasured load job runs, then starts after it ends, finds no model, and exits 75. On the next wave, the load job is measured, so the unmeasured worker starts beside it while the model stays loaded, and that run measures the worker.
+Since v5.6.3, a new worker kind gets measured without a deadlock. Submit the load job first. Even when the load kind is unmeasured, or its measurement has expired after 24 hours, the load job runs alone only for those few seconds. It records its measurement when it exits, and it leaves the model loaded in graphics memory.
+
+Queued worker jobs can then start right after the load job exits. The first worker measures only its own working set, and the runner packs the rest beside it. A worker exits 75 only if the model unloads before that worker starts.
 
 ### Example jobs
 
@@ -188,35 +185,14 @@ A load job:
 # runner-role: load
 # runner-model: example-vision:latest
 # runner-rule: <rule> step <n>
-import json, sys, time, urllib.request
-OLLAMA, MODEL, KEEP = "http://127.0.0.1:11434", "example-vision:latest", "2m"
-POLL_S, IDLE_S, GRACE_S = 5, 120, 180
+import json, sys, urllib.request
+OLLAMA, MODEL, KEEP = "http://127.0.0.1:11434", "example-vision:latest", "10m"
 
-def post(path, body):
-    req = urllib.request.Request(OLLAMA + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-    return urllib.request.urlopen(req, timeout=600).read()
-
-def expires_at():
-    models = json.loads(urllib.request.urlopen(OLLAMA + "/api/ps", timeout=10).read()).get("models") or []
-    for m in models:
-        if MODEL in (m.get("name"), m.get("model")): return m.get("expires_at")
-    return None
-
-post("/api/generate", {"model": MODEL, "keep_alive": KEEP})   # load only, no prompt
+body = {"model": MODEL, "keep_alive": KEEP}
+req = urllib.request.Request(OLLAMA + "/api/generate", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+urllib.request.urlopen(req, timeout=600).read()   # load only, no prompt
 print("MODEL LOADED", flush=True)
-start = last_used = time.time(); seen = expires_at()
-while True:
-    time.sleep(POLL_S)
-    now, cur = time.time(), expires_at()
-    if cur is None: sys.exit(1)                               # the model is gone
-    if seen is not None and cur > seen:                       # a worker request moved expires_at forward
-        last_used = now
-        post("/api/generate", {"model": MODEL, "keep_alive": KEEP})
-        cur = expires_at()
-    seen = cur
-    if now - start > GRACE_S and now - last_used > IDLE_S:
-        post("/api/generate", {"model": MODEL, "keep_alive": 0})   # unload
-        sys.exit(0)
+sys.exit(0)                                       # the model stays loaded for the keep_alive window
 ```
 
 A worker job:
@@ -228,7 +204,7 @@ A worker job:
 # runner-model: example-vision:latest
 # runner-rule: <rule> step <n>
 import json, sys, urllib.request
-OLLAMA, MODEL, KEEP = "http://127.0.0.1:11434", "example-vision:latest", "2m"
+OLLAMA, MODEL, KEEP = "http://127.0.0.1:11434", "example-vision:latest", "10m"
 
 def model_loaded():
     models = json.loads(urllib.request.urlopen(OLLAMA + "/api/ps", timeout=10).read()).get("models") or []
