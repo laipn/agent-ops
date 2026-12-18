@@ -302,7 +302,7 @@ The runner works best for repeatable, batchable background work split into many 
 - Keep short status, FAQ answers, and pure background worker reports that need no human steering in the current session.
 - Do not spawn a new session for every minor update or when a background worker with no human conversation is enough.
 - If the human never engages and that session's purpose sits idle for a while, stop or archive it. Do not leave unused sessions open forever.
-- When a session or tab was opened for a bounded purpose (e.g. a gate decision, a one-shot land, a side investigation) and that purpose is done — landed, decided, or clearly abandoned — and the human was using it, tell them they can close that session/tab. Use a `DONE:` line that says so explicitly (e.g. `DONE: this tab's purpose is finished — you can close it.`).
+- When a session or tab was opened for a bounded purpose (e.g. a gate decision, a one-shot land, a side investigation) and that purpose is done — landed, decided, or clearly abandoned — and the human was using it, tell them they can close that session/tab. Use a `DONE: Task.` line that says so explicitly (e.g. `DONE: Close this tab. This tab's purpose is finished — you can close it.`).
 - Do not ask them to close the main ongoing coordinator thread.
 - Do not nag; one clear notice when the purpose completes is enough.
 - Policy.
@@ -313,22 +313,23 @@ The runner works best for repeatable, batchable background work split into many 
 
 ## Human-facing messages
 
-- Lead every user-visible reply with one of these labels on its own first line (or as the first words). Every prefix ends with a colon:
-  - `STATUS:` — what is already true.
-  - `PLAN:` — what is intended or started but not yet confirmed.
-  - `EDIT:` — when an edit is made, lead with `EDIT:` and summarize what changed.
-  - `NEED YOU:` — blocked on a human decision or answer. Stays first when blocked.
-  - `CLARIFICATION:` — a question that does not stop the work.
-  - `WARNING:` — something suspected to be an issue. Lead with `WARNING:` when not blocked.
-  - `ANSWER:` — the reply answers a question. Lead with `ANSWER:` unless blocked or carrying a warning. `ANSWER:` marks the sentence that answers the question.
-  - `FOLLOW UP:` — an optional next step that does not need an answer. `PLAN:` stays for work already intended or started.
-  - `DONE:` — deliverable finished.
-- Use `SUMMARY:` only after a long reply, the short version at the end.
-- When `STATUS:` and `PLAN:` both appear, `STATUS:` comes first.
-- Do not bury a need-you ask inside a status paragraph. If both appear, put `NEED YOU:` first, then `STATUS:` for the rest.
-- When a reply is blocked, put `NEED YOU:` first, even if the reply also answers a question, carries a warning, or makes an edit.
+- Lead every user-visible reply with one of these labels on its own first line (or as the first words). Every prefix ends with a colon, then the task name, then a period, and the sentence follows. Form: `PREFIX: Task.`
+  - Example: `STATUS: Broken PPV diagram. The Find skipped joins diagram still fails on GitHub.`
+  - `STATUS: Task.` — what is already true.
+  - `PLAN: Task.` — what is intended or started but not yet confirmed.
+  - `EDIT: Task.` — when an edit is made, lead with `EDIT: Task.` and summarize what changed.
+  - `NEED YOU: Task.` — blocked on a human decision or answer. Stays first when blocked.
+  - `CLARIFICATION: Task.` — a question that does not stop the work.
+  - `WARNING: Task.` — something suspected to be an issue. Lead with `WARNING: Task.` when not blocked.
+  - `ANSWER: Task.` — the reply answers a question. Lead with `ANSWER: Task.` unless blocked or carrying a warning. `ANSWER: Task.` marks the sentence that answers the question.
+  - `FOLLOW UP: Task.` — an optional next step that does not need an answer. `PLAN: Task.` stays for work already intended or started.
+  - `DONE: Task.` — deliverable finished.
+- Use `SUMMARY: Task.` only after a long reply, the short version at the end.
+- When `STATUS: Task.` and `PLAN: Task.` both appear, `STATUS: Task.` comes first.
+- Do not bury a need-you ask inside a status paragraph. If both appear, put `NEED YOU: Task.` first, then `STATUS: Task.` for the rest.
+- When a reply is blocked, put `NEED YOU: Task.` first, even if the reply also answers a question, carries a warning, or makes an edit.
 - Prefer one short labeled block over long prose. Policy.
-- Product UI collapsible/tool dropdowns cannot be color-coded or fully suppressed by agents. Minimize user-facing noise: don't paste huge tool dumps; keep `STATUS:` lines short so the label is what they scan. Policy.
+- Product UI collapsible/tool dropdowns cannot be color-coded or fully suppressed by agents. Minimize user-facing noise: don't paste huge tool dumps; keep `STATUS: Task.` lines short so the label is what they scan. Policy.
 
 ## Section use in large docs
 
