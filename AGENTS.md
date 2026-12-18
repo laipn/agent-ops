@@ -64,7 +64,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics-card workers and model jobs
 
-The runner (`runner/job_runner.py`, v6.0.2) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
+The runner (`runner/job_runner.py`, v6.0.3) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
 
 This pattern is additive increase, multiplicative decrease (AIMD), as in network congestion control. Here the decrease goes straight to the count of jobs still running, instead of halving.
 
@@ -72,7 +72,7 @@ This pattern is additive increase, multiplicative decrease (AIMD), as in network
 
 - The resolve lane runs one job at a time, and the cpu lane runs up to two.
 - A job with no `# runner-lane:` line is exclusive. It starts only when every lane is idle, and no other job starts while it runs. An unknown lane name is treated the same way.
-- Gpu-lane jobs of one kind run in parallel up to that kind's `num_workers`. The ceiling is 8 (`RUNNER_GPU_MAX_WORKERS`), or `RUNNER_GPU_MAX` when that is set to a positive number.
+- Gpu-lane jobs of one kind run in parallel up to that kind's `num_workers`. The ceiling is 32 (`RUNNER_GPU_MAX_WORKERS`), or `RUNNER_GPU_MAX` when that is set to a positive number. The runner still adds one worker at a time and stops when the card is full or out of memory. 32 is the most it may reach, not a target.
 
 ### A job's kind
 

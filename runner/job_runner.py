@@ -1,4 +1,6 @@
-# Hidden lane-based job runner v6.0.2.
+# Hidden lane-based job runner v6.0.3.
+# v6.0.3: GPU worker ceiling 32. RUNNER_GPU_MAX_WORKERS defaults to 32. The probe still adds one worker at a time and
+#    stops at overload or saturation, so 32 is the most it may reach, not a target.
 # v6.0.0: ADAPTIVE GPU WORKERS. The gpu lane no longer estimates graphics memory. Each gpu job kind keeps its own worker count,
 #    num_workers, and the runner finds it by trying: it adds one worker while there is room and takes workers away as soon as the
 #    computer shows overload (additive increase; the decrease goes straight to the worker count that is still running).
@@ -15,7 +17,7 @@
 #    may probe back up to locked_workers, never past it. An overload clears trimmed_from and the trim lock.
 # v6.0.1: LOCK THE CEILING replaces the v6.0.0 exponential probe backoff.
 #    STATE: gpu_workers.json beside the runner. Per kind: num_workers (starts at 1, floor 1, ceiling RUNNER_GPU_MAX when set, else
-#    RUNNER_GPU_MAX_WORKERS, default 8), last_probe_at, probing and probe_until, and when the ceiling is locked: locked, locked_at
+#    RUNNER_GPU_MAX_WORKERS, default 32), last_probe_at, probing and probe_until, and when the ceiling is locked: locked, locked_at
 #    and locked_free_vram_mb (live free VRAM in MB when it was locked).
 #    "requeues" counts how often the runner requeued each job. A restart closes any open probe window.
 #    KIND: the key from "# runner-kind:", "# runner-role:" and the model, as since v5.6.2 (notes below). A gpu job without a kind tag
@@ -170,7 +172,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v6.0.2"
+VER="v6.0.3"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -599,7 +601,7 @@ OOM_CODES=(3221225495,-1073741801)   # 0xC0000017 STATUS_NO_MEMORY
 def _envf(name,default):
     try: return float(os.environ.get(name) or default)
     except Exception: return float(default)
-GPU_MAX_WORKERS=max(1,_gpu_cap() or int(_envf("RUNNER_GPU_MAX_WORKERS",8)))
+GPU_MAX_WORKERS=max(1,_gpu_cap() or int(_envf("RUNNER_GPU_MAX_WORKERS",32)))
 PROBE_COOLDOWN_S=_envf("RUNNER_PROBE_COOLDOWN_S",30)
 UNLOCK_JUMP_MB=_envf("RUNNER_UNLOCK_FREE_VRAM_JUMP_MB",2048)
 UNLOCK_IDLE_S=_envf("RUNNER_UNLOCK_IDLE_S",1800)
