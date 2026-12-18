@@ -306,6 +306,10 @@ The runner works best for repeatable, batchable background work split into many 
 - Do not nag; one clear notice when the purpose completes is enough.
 - Policy.
 
+## Implied fixes
+
+- When Lai implies a fix, do the fix. Say in that reply that you are doing it. When the fix is done, say how it was fixed. Do not stop at a recommendation. Policy.
+
 ## Human-facing messages
 
 - Lead every user-visible reply with one of these labels on its own first line (or as the first words):
