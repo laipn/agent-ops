@@ -313,13 +313,15 @@ The runner works best for repeatable, batchable background work split into many 
 
 ## Human-facing messages
 
-- Lead every user-visible reply with one of these labels on its own first line (or as the first words):
-  - `STATUS:` — FYI only; no reply needed.
-  - `NEED YOU:` — blocked on a human decision or answer; wait.
-  - `DONE:` — deliverable finished; reply optional.
-- Do not bury a need-you ask inside a status paragraph. If both appear, put `NEED YOU:` first, then `STATUS:` for the rest.
+- Lead every user-visible reply with one of these labels on its own first line, or as the first words.
+- `STATUS:` is what is already true. No reply is needed.
+- `PLAN:` is what you intend to do, or have started and have not confirmed yet.
+- `NEED YOU:` means you are blocked on a human decision or answer. Wait.
+- `DONE:` means the deliverable is finished. A reply is optional.
+- Put a fact under `STATUS:` and an intention under `PLAN:`. When both appear, `STATUS:` comes first.
+- Do not bury a need-you ask inside a status paragraph. When `NEED YOU:` appears with the others, put it first, then `STATUS:`, then `PLAN:`.
 - Prefer one short labeled block over long prose. Policy.
-- Product UI collapsible/tool dropdowns cannot be color-coded or fully suppressed by agents. Minimize user-facing noise: don't paste huge tool dumps; keep STATUS lines short so the label is what they scan. Policy.
+- Product UI collapsible/tool dropdowns cannot be color-coded or fully suppressed by agents. Minimize user-facing noise: don't paste huge tool dumps; keep `STATUS:` and `PLAN:` lines short so the label is what they scan. Policy.
 
 ## Section use in large docs
 
