@@ -64,7 +64,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics-card workers and model jobs
 
-The runner (`runner/job_runner.py`, v6.0.3) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
+The runner (`runner/job_runner.py`, v6.0.4) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
 
 This pattern is additive increase, multiplicative decrease (AIMD), as in network congestion control. Here the decrease goes straight to the count of jobs still running, instead of halving.
 
@@ -98,7 +98,12 @@ The file `gpu_workers.json` beside the runner holds these fields for each kind:
 - `last_probe_at`: when the kind last probed. The next probe waits for a fixed 30s cooldown (`RUNNER_PROBE_COOLDOWN_S`).
 - `probing` and `probe_until`: whether a probe window is open, and when it closes. A runner restart closes an open window.
 - `locked`: whether the kind's ceiling is locked. A locked kind never probes.
-- `locked_at` and `locked_free_vram_mb`: when the ceiling was locked, and the free graphics memory in megabytes (MB) at that moment. These fields exist only while the kind is locked.
+- `locked_at`: when the ceiling was locked. This field exists only while the kind is locked.
+- `lock_needs`: which resources have to ease before the runner raises `num_workers`. Each entry is `ram`, `free_vram`, or `shared`.
+- A lock written before v6.0.4 has no `lock_needs`. On startup the runner reads the latest `GPU OVERLOAD` line for that kind in `runner.log` and records that signal. With no such line, the lock waits on free graphics memory.
+- `locked_ram_avail_mb`: available system memory, in megabytes (MB), when a swapping signal locked the ceiling.
+- `locked_shared_mb`: shared graphics memory of the gpu-lane jobs, in MB, when a shared-memory signal locked the ceiling.
+- `locked_free_vram_mb`: free graphics memory, in MB, when an out-of-memory signal or an Ollama spill locked the ceiling. A lock from before v6.0.4 has this field and no `lock_needs`.
 
 The file also counts, under `requeues`, how often the runner requeued each job. To reset a kind, delete its entry while the runner is stopped. Since v6.0.0, the runner no longer reads `gpu_kind_stats.json`. Since v6.0.1, it drops the v6.0.0 backoff fields from `gpu_workers.json` and keeps each kind's `num_workers`.
 
@@ -154,15 +159,17 @@ Since v6.0.2, the runner lowers a kind's `num_workers` by 1, without killing any
 
 ### Locked ceiling
 
-Since v6.0.1, an overload locks the ceiling instead of starting a backoff timer.
+Since v6.0.1, an overload locks the ceiling instead of starting a backoff timer. Since v6.0.4, the signal that tripped the lock decides which resource has to ease before the runner raises `num_workers`.
 
-- A locked kind keeps running up to its `num_workers` jobs, but it never probes `num_workers` + 1. Waiting longer never unlocks it on its own, short of the time limit below.
-- The runner unlocks a locked kind when any of these happens:
-  - Live free graphics memory, read with `nvidia-smi`, is at least 2048 MB (2 GB) above `locked_free_vram_mb` (`RUNNER_UNLOCK_FREE_VRAM_JUMP_MB`). A game, Goose or another program has then freed graphics memory.
-  - The kind has had no running or queued jobs for 30m (1800s) (`RUNNER_UNLOCK_IDLE_S`). A ceiling from an earlier session then does not stick.
-  - 1h (3600s) has passed since `locked_at` (`RUNNER_UNLOCK_AFTER_S`), even while a batch keeps running. A one-off spike then cannot pin a long batch.
-- Unlocking clears `locked`, `locked_at` and `locked_free_vram_mb`, and the kind probes again from its current `num_workers`. The runner logs each unlock as `GPU UNLOCK`.
-- When free graphics memory cannot be read at lock time, the lock records none, and only the idle rule or the time limit unlocks it.
+- A locked kind keeps running up to its `num_workers` jobs, but it never probes `num_workers` + 1.
+- The runner records one resource per signal, and a later signal of a different kind adds its own. Every recorded resource has to ease:
+  - Swapping records available system memory. The ceiling stays locked until available system memory is at least 2048 MB higher (`locked_ram_avail_mb`, `RUNNER_UNLOCK_FREE_RAM_JUMP_MB`).
+  - Shared graphics memory records that shared memory. The ceiling stays locked until the gpu-lane jobs' shared graphics memory is at or under half the spill line, 256 MB when the line is 512 MB (`locked_shared_mb`, `RUNNER_UNLOCK_SHARED_MB`).
+  - A graphics-card out-of-memory signal, and an Ollama spill, record free graphics memory. The ceiling stays locked until free graphics memory is at least 2048 MB higher (`locked_free_vram_mb`, `RUNNER_UNLOCK_FREE_VRAM_JUMP_MB`). Out-of-memory text that says the process needs more system memory is a swapping lock.
+- The kind also unlocks when it has had no running or queued jobs for 30m (1800s) (`RUNNER_UNLOCK_IDLE_S`). A ceiling from an earlier session then does not stick.
+- The 1h limit (`RUNNER_UNLOCK_AFTER_S`, 3600s after `locked_at`) unlocks the ceiling only when the runner has no reading for that resource. A reading that still shows the resource tight keeps the ceiling locked.
+- Unlocking clears the lock fields, and the kind probes again from its current `num_workers`. The runner logs each unlock as `GPU UNLOCK`.
+- When the resource cannot be read at lock time, the lock waits for the first reading and uses that as the baseline. Until a reading exists, the idle rule or the 1h limit unlocks it.
 - The runner checks for unlocks every 10s (`RUNNER_UNLOCK_CHECK_S`), also while no gpu-lane job runs.
 - With one job of the kind running, the runner never kills. It writes `GPU OVERLOAD AT FLOOR` to `runner.log` and the job log, and it sends an `overload_floor` notification at most once every 600s per kind (`RUNNER_FLOOR_WARN_S`). The job runs to its end. Typical causes are an Ollama model that alone is too large for the card, for example from its `num_ctx` or `OLLAMA_NUM_PARALLEL` setting, and one job that alone fills system memory.
 - Each running job that saw a signal reports it in its completion notification.
