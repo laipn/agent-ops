@@ -410,23 +410,89 @@ def test_system_memory_oom_text_is_a_ram_lock():
     m.overload("oom", "CUDA out of memory", now)
     assert m.kstate(KIND)["lock_needs"] == ["free_vram"] and m.kstate(KIND)["locked_free_vram_mb"] == 1500.0
 
-def test_restart_reads_the_overload_reason_from_the_log():
+def test_restart_reads_every_overload_since_the_lock():
     m = load(); now = time.time()
     log = os.path.join(m.home, "jobs", "runner.log")
     os.makedirs(os.path.dirname(log), exist_ok=True)
+    def stamp(dt): return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now + dt))
     with open(log, "w", encoding="utf-8") as f:
-        f.write("GPU OVERLOAD oom kind=%s: CUDA out of memory; old line\n" % KIND)
-        f.write("GPU OVERLOAD swap kind=%s: system RAM at 97%% for 16s+; num_workers 6 -> 5; ceiling locked\n" % KIND)
+        f.write("%s GPU OVERLOAD oom kind=%s: CUDA out of memory; from before this lock\n" % (stamp(-3600), KIND))
+        f.write("%s GPU OVERLOAD swap kind=%s: system RAM at 97%% for 16s+\n" % (stamp(1), KIND))
+        f.write("%s GPU OVERLOAD shared_spill kind=%s: 1800 MB shared GPU memory\n" % (stamp(2), KIND))
+        f.write("%s GPU OVERLOAD AT FLOOR kind=%s: one worker (a.py) and still overloaded: system RAM at 97%%.\n" % (stamp(3), KIND))
     json.dump({"kinds": {KIND: {"num_workers": 5, "locked": True, "locked_at": now, "locked_free_vram_mb": 8743.0,
                                 "locked_workers": 5}}, "requeues": {}}, open(m.WSTATE, "w"))
     os.environ["RUNNER_HOME"] = m.home
     src = open(RUNNER, encoding="utf-8").read(); src = src[:src.index("\nthreading.Thread(target=gpu_monitor")]
     m2 = type(sys)("jr_v604mig"); m2.__file__ = RUNNER; exec(compile(src, RUNNER, "exec"), m2.__dict__)
     k2 = m2.kstate(KIND)
-    assert k2["lock_needs"] == ["ram"] and k2.get("locked_ram_pending") is True
+    assert k2["lock_needs"] == ["ram", "shared"] and k2.get("locked_ram_pending") is True and k2.get("locked_shared_pending") is True
     assert "locked_free_vram_mb" not in k2 and k2["locked"] is True and k2["num_workers"] == 5
     saved = json.load(open(m2.WSTATE, encoding="utf-8"))
-    assert saved["kinds"][KIND]["lock_needs"] == ["ram"]
+    assert saved["kinds"][KIND]["lock_needs"] == ["ram", "shared"]
+
+def test_status_no_memory_is_a_ram_lock():
+    m = load(); now = time.time()
+    running(m, "solo.py", t0=now - 5)
+    m.mem_status = lambda: {"load": 97.0, "avail": 300.0, "total": 32000.0}
+    m.overload("oom", "exit code -1073741801 is STATUS_NO_MEMORY", now)
+    assert m.kstate(KIND)["lock_needs"] == ["ram"] and m.kstate(KIND)["locked_ram_avail_mb"] == 300.0
+
+def test_legacy_vram_baseline_stays_when_a_new_signal_arrives():
+    m = load(); now = time.time()
+    k = m.kstate(KIND)
+    k.update(num_workers=2, locked=True, locked_at=now - 5, locked_free_vram_mb=1500.0, locked_workers=2)
+    k.pop("lock_needs", None)
+    running(m, "a.py", t0=now - 20); running(m, "b.py", t0=now - 10)
+    m.mem_status = lambda: {"load": 97.0, "avail": 400.0, "total": 32000.0}
+    assert m.overload("swap", "system RAM at 97%", now) == "b.py"
+    assert k["lock_needs"] == ["free_vram", "ram"] and k["locked_free_vram_mb"] == 1500.0 and k["locked_ram_avail_mb"] == 400.0
+
+def test_settle_records_a_new_resource_without_another_kill():
+    m = load(); now = time.time()
+    k = m.kstate(KIND); k["num_workers"] = 3
+    for i, n in enumerate(("a.py", "b.py", "c.py")): running(m, n, t0=now - 30 + i)
+    m.mem_status = lambda: {"load": 97.0, "avail": 500.0, "total": 32000.0}
+    free_vram(m, 4000.0)
+    assert m.overload("swap", "system RAM at 97%", now) == "c.py"
+    assert m.overload("oom", "CUDA out of memory", now + 5) is None and not any(v == "b.py" for v in m.KILLREQ)
+    assert k["lock_needs"] == ["ram", "free_vram"] and k["locked_free_vram_mb"] == 4000.0 and k["num_workers"] == 2
+    assert "also waiting on free_vram while settling" in rlog_text(m)
+
+def test_oom_baseline_uses_the_tighter_recent_free_vram():
+    m = load(); now = time.time()
+    k = m.kstate(KIND); k["num_workers"] = 2
+    running(m, "a.py", t0=now - 20); running(m, "b.py", t0=now - 10)
+    m.GPU_SAMPLES[:] = [{"t": now - 4, "free": 1200.0, "util": 40.0}, {"t": now - 2, "free": 900.0, "util": 40.0}]
+    free_vram(m, 7000.0)   # the crashed process has already released its graphics memory
+    assert m.overload("oom", "CUDA out of memory", now) == "b.py"
+    assert k["lock_needs"] == ["free_vram"] and k["locked_free_vram_mb"] == 900.0
+
+def test_shared_pending_does_not_adopt_zero():
+    m = load(); now = time.time()
+    k = m.kstate(KIND)
+    k.update(num_workers=1, locked=True, locked_at=now, locked_workers=1, lock_needs=["shared"], locked_shared_pending=True)
+    m.SIG["shared_mb"] = 0.0; m.SIG["shared_read"] = True
+    running(m, "a.py", t0=now - 10)
+    m.unlock_tick(now + 30, force=True)
+    assert k["locked"] is True and k.get("locked_shared_pending") is True and "locked_shared_mb" not in k
+    m.SIG["shared_mb"] = 800.0
+    m.unlock_tick(now + 40, force=True)
+    assert k["locked"] is True and k["locked_shared_mb"] == 800.0 and "locked_shared_pending" not in k
+    m.SIG["shared_mb"] = 256.0
+    m.unlock_tick(now + 50, force=True)
+    assert k["locked"] is False
+
+def test_tick_records_swap_and_oom_together():
+    m = load(); now = time.time(); tick_setup(m, now)
+    m.mem_status = lambda: {"load": 97.0, "avail": 400.0, "total": 32000.0}
+    m.gpu_tick(now)   # swap timer starts
+    lp = os.path.join(m.LOGS, "w0.log")
+    with open(lp, "w") as f: f.write("start\n")
+    m.LOGOFF["w0.py"] = os.path.getsize(lp)
+    with open(lp, "a") as f: f.write("torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2 GiB\n")
+    assert m.gpu_tick(now + 16) == "w2.py"
+    assert m.kstate(KIND)["lock_needs"] == ["ram", "free_vram"]
 
 def test_lock_survives_restart_and_v600_backoff_fields_are_dropped():
     m = load(); now = time.time()

@@ -654,26 +654,53 @@ def load_wstate():
             for f in ("probe_backoff_s","next_probe_at"): k.pop(f,None)   # v6.0.0 backoff fields
     _migrate_lock_reasons(s)
     return s
+def _line_clock(text):
+    try: return time.mktime(time.strptime(text,"%Y-%m-%d %H:%M:%S"))
+    except Exception: return None
+def _overload_metric(status,text):
+    """Resource named by one GPU OVERLOAD line. A floor line has no status word, so the message is read instead.
+    Kept free of lock_metric: migration runs while the module is still loading."""
+    ram=re.search(r"system RAM|STATUS_NO_MEMORY|\bMemoryError\b|requires more system memory|paging file",text or "",re.I)
+    if status=="swap" or (status in ("oom","") and ram): return "ram"
+    if status=="shared_spill": return "shared"
+    if status=="spill": return "free_vram"
+    if status=="oom": return "free_vram"
+    if re.search(r"shared GPU memory|shared memory",text or "",re.I): return "shared"
+    if ram: return "ram"
+    if re.search(r"Ollama spilled|CUDA|out-of-memory|out of memory",text or "",re.I): return "free_vram"
+    return None
 def _migrate_lock_reasons(s):
-    """A lock from before v6.0.4 stored only free VRAM. The latest GPU OVERLOAD line in runner.log names the signal, and that signal becomes lock_needs."""
+    """A lock from before v6.0.4 stored only free VRAM. Every GPU OVERLOAD line for that kind at or after locked_at, including a floor line, adds its resource. A line with no clock, or from before the lock, is left out. With no such line the stored free-VRAM baseline stays."""
     global MIGRATED
     pending=[(kd,k) for kd,k in s["kinds"].items() if isinstance(k,dict) and k.get("locked") and not k.get("lock_needs")]
     if not pending: return
     try:
-        with open(RL,encoding="utf-8",errors="replace") as f:
-            f.seek(0,2); n=f.tell(); f.seek(max(0,n-2000000)); txt=f.read()
+        with open(RL,"rb") as f:
+            f.seek(0,2); n=f.tell(); f.seek(max(0,n-50000000)); txt=f.read().decode("utf-8","replace")
     except Exception: return
     for kd,k in pending:
-        last=None; tail=""
-        for m in re.finditer(r"GPU OVERLOAD (\w+) kind=%s: ([^\r\n]*)"%re.escape(kd),txt): last,tail=m.group(1),m.group(2)
-        if last=="swap" or (last=="oom" and re.search(r"system memory|\bMemoryError\b",tail)):
-            k["lock_needs"]=["ram"]; k["locked_ram_pending"]=True
-            k.pop("locked_free_vram_mb",None); k.pop("locked_free_pending",None); MIGRATED=True
-        elif last=="shared_spill":
-            k["lock_needs"]=["shared"]; k["locked_shared_pending"]=True
-            k.pop("locked_free_vram_mb",None); k.pop("locked_free_pending",None); MIGRATED=True
-        elif last in ("oom","spill"):
-            k["lock_needs"]=["free_vram"]; MIGRATED=True
+        found=[]
+        rx=re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) GPU OVERLOAD (\w+) kind=%s: (.*)$"%re.escape(kd),re.M)
+        fx=re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) GPU OVERLOAD AT FLOOR kind=%s: (.*)$"%re.escape(kd),re.M)
+        locked_at=float(k.get("locked_at") or 0)
+        for m in rx.finditer(txt):
+            if m.group(2)=="AT": continue
+            ts=_line_clock(m.group(1))
+            if ts is None or ts<locked_at-2: continue
+            metric=_overload_metric(m.group(2),m.group(3))
+            if metric and metric not in found: found.append(metric)
+        for m in fx.finditer(txt):
+            ts=_line_clock(m.group(1))
+            if ts is None or ts<locked_at-2: continue
+            metric=_overload_metric("",m.group(2))
+            if metric and metric not in found: found.append(metric)
+        if not found: continue
+        k["lock_needs"]=found; MIGRATED=True
+        if "ram" in found and k.get("locked_ram_avail_mb") is None: k["locked_ram_pending"]=True
+        if "shared" in found and k.get("locked_shared_mb") is None: k["locked_shared_pending"]=True
+        if "free_vram" in found and k.get("locked_free_vram_mb") is None and not k.get("locked_free_pending"): k["locked_free_pending"]=True
+        if "free_vram" not in found:
+            k.pop("locked_free_vram_mb",None); k.pop("locked_free_pending",None)
 MIGRATED=False
 WS=load_wstate()
 def save_wstate():
@@ -860,7 +887,7 @@ def lock_metric(status,msg):
     """Which resource has to ease before num_workers may rise: ram, free_vram, or shared."""
     if status=="swap": return "ram"
     if status=="shared_spill": return "shared"
-    if status=="oom" and re.search(r"requires more system memory|\bMemoryError\b",msg or "",re.I): return "ram"
+    if status=="oom" and re.search(r"requires more system memory|\bMemoryError\b|STATUS_NO_MEMORY|paging file",msg or "",re.I): return "ram"
     return "free_vram"
 def lock_needs_of(k):
     """Metrics this lock is waiting on. A lock from before v6.0.4 has only locked_free_vram_mb, so it waits on free VRAM."""
@@ -868,8 +895,18 @@ def lock_needs_of(k):
     if isinstance(needs,list) and needs: return [x for x in needs if x in ("ram","free_vram","shared")]
     if k.get("locked"): return ["free_vram"]
     return []
+def tight_free_vram(smp):
+    """Lowest recent free VRAM, so an OOM noticed after the process exits still records the tighter reading from before the release."""
+    vals=[]
+    if smp and smp.get("free") is not None: vals.append(float(smp["free"]))
+    for s in GPU_SAMPLES:
+        if s.get("free") is not None: vals.append(float(s["free"]))
+    return min(vals) if vals else None
 def snapshot_lock(k,metric):
-    """Record the baseline of <metric> the first time this lock names it. A later signal keeps the first baseline."""
+    """Record the baseline of <metric> the first time this lock names it. A later signal keeps the first baseline.
+    A lock from before v6.0.4 keeps its stored free-VRAM baseline when a new signal is added."""
+    if not k.get("lock_needs") and k.get("locked") and (k.get("locked_free_vram_mb") is not None or k.get("locked_free_pending")):
+        k["lock_needs"]=["free_vram"]
     needs=list(k.get("lock_needs") or [])
     if metric in needs: return
     if metric=="ram":
@@ -877,12 +914,13 @@ def snapshot_lock(k,metric):
         if m is None: k["locked_ram_pending"]=True
         else: k["locked_ram_avail_mb"]=float(m["avail"]); k.pop("locked_ram_pending",None)
     elif metric=="shared":
-        if not SIG.get("shared_read",True): k["locked_shared_pending"]=True
-        else: k["locked_shared_mb"]=float(SIG.get("shared_mb") or 0.0); k.pop("locked_shared_pending",None)
+        mb=SIG.get("shared_mb") if SIG.get("shared_read",True) else None
+        if mb is None or float(mb)<=UNLOCK_SHARED_MB: k["locked_shared_pending"]=True
+        else: k["locked_shared_mb"]=float(mb); k.pop("locked_shared_pending",None)
     else:
-        smp=gpu_sample()
-        if smp is None: k["locked_free_pending"]=True
-        else: k["locked_free_vram_mb"]=float(smp["free"]); k.pop("locked_free_pending",None)
+        base=tight_free_vram(gpu_sample())
+        if base is None: k["locked_free_pending"]=True
+        else: k["locked_free_vram_mb"]=base; k.pop("locked_free_pending",None)
     needs.append(metric); k["lock_needs"]=needs
 def metric_state(k,metric,free,ram,shared):
     """True when <metric> has eased enough to raise num_workers, False when it has not, None when it cannot be read.
@@ -894,7 +932,8 @@ def metric_state(k,metric,free,ram,shared):
         if base is None or ram is None: return None
         return float(ram["avail"])>=float(base)+UNLOCK_RAM_JUMP_MB
     if metric=="shared":
-        if k.get("locked_shared_pending") and shared is not None and k.get("locked_shared_mb") is None:
+        if k.get("locked_shared_pending") and k.get("locked_shared_mb") is None:
+            if shared is None or float(shared)<=UNLOCK_SHARED_MB: return None
             k["locked_shared_mb"]=float(shared); k.pop("locked_shared_pending",None); return False
         base=k.get("locked_shared_mb")
         if base is None or shared is None: return None
@@ -1111,7 +1150,17 @@ def overload(status,msg,now=None,kind=None,gone=None):
     Kills the newest running job of the kind when 2 or more run; at one job it only warns. Returns the job it kills, or None."""
     now=time.time() if now is None else now
     with CTRL:
-        if now<SIG.get("settle_until",0.0): return None
+        if now<SIG.get("settle_until",0.0):
+            run=gpu_running(); kind=kind or (run[0][1]["kind"] if run else None)
+            if kind is None: return None
+            k=kstate(kind)
+            if k.get("locked"):
+                before=list(k.get("lock_needs") or [])
+                snapshot_lock(k,lock_metric(status,msg))
+                if list(k.get("lock_needs") or [])!=before:
+                    save_wstate()
+                    rlog("GPU OVERLOAD %s kind=%s: also waiting on %s while settling; no further kill lane=gpu"%(status,kind,lock_metric(status,msg)))
+            return None
         run=gpu_running()
         kind=kind or (run[0][1]["kind"] if run else None)
         if kind is None: return None
@@ -1298,23 +1347,25 @@ def gpu_tick(now=None):
                     msg="out-of-memory text in its output: '%s'"%t[max(0,mm.start()-80):mm.end()+80].replace("\r"," ").replace("\n"," | ").strip()[:240]
                     flag(k,lanes.get(k,"gpu"),"oom",msg); oom=oom or (k,msg)
         except Exception: pass
-    ev=None
+    evs=[]
     if SIG["swap_since"] is not None and now-SIG["swap_since"]>=SWAP_S:
-        ev=("swap","system RAM at %.0f%% for %gs+ (Windows is swapping)"%(SIG.get("ram_load") or 0,SWAP_S))
-    elif SIG["shared_since"] is not None and now-SIG["shared_since"]>=SHARED_S:
+        evs.append(("swap","system RAM at %.0f%% for %gs+ (Windows is swapping)"%(SIG.get("ram_load") or 0,SWAP_S)))
+    if SIG["shared_since"] is not None and now-SIG["shared_since"]>=SHARED_S:
         top=sorted(SIG["shared_per"].items(),key=lambda kv:-kv[1])
-        ev=("shared_spill","GPU jobs spilling to shared memory (DRAM+CPU): %.0f MB shared GPU memory for %gs+ (%s)"%(SIG["shared_mb"],SHARED_S,", ".join("%s %.0f MB"%kv for kv in top if kv[1]>0)))
-    elif SIG.get("ol_new"):
-        ev=("spill","Ollama spilled to CPU/RAM: %s"%"; ".join(SIG["ol_new"]))
+        evs.append(("shared_spill","GPU jobs spilling to shared memory (DRAM+CPU): %.0f MB shared GPU memory for %gs+ (%s)"%(SIG["shared_mb"],SHARED_S,", ".join("%s %.0f MB"%kv for kv in top if kv[1]>0))))
+    if SIG.get("ol_new"):
+        evs.append(("spill","Ollama spilled to CPU/RAM: %s"%"; ".join(SIG["ol_new"])))
         SIG["ol_base"]=set(SIG.get("ol_base") or ())|set(SIG["ol_new"]); SIG["ol_new"]=None   # counts once
-    elif oom:
-        ev=("oom","%s in %s"%(oom[1],oom[0]))
+    if oom:
+        evs.append(("oom","%s in %s"%(oom[1],oom[0])))
     victim=None
-    if ev:
-        if ev[0]!="oom":
-            for k in names: flag(k,lanes.get(k,"gpu"),ev[0],ev[1])
-        victim=overload(ev[0],ev[1],now)
-    if not ev: trim_tick(now)
+    if evs:
+        for status,msg in evs:
+            if status!="oom":
+                for k in names: flag(k,lanes.get(k,"gpu"),status,msg)
+        victim=overload(evs[0][0],evs[0][1],now)
+        for status,msg in evs[1:]: overload(status,msg,now)   # the settle window records each further resource and does not kill again
+    if not evs: trim_tick(now)
     probe_tick(now); unlock_tick(now)
     return victim
 def gpu_monitor():
