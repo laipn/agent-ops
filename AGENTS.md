@@ -316,12 +316,14 @@ The runner works best for repeatable, batchable background work split into many 
 - Lead every user-visible reply with one of these labels on its own first line, or as the first words.
 - `STATUS:` is what is already true. No reply is needed.
 - `PLAN:` is what you intend to do, or have started and have not confirmed yet.
+- `EDIT:` is what an edit changed. Summarize the change.
 - `NEED YOU:` means you are blocked on a human decision or answer. Wait.
 - `DONE:` means the deliverable is finished. A reply is optional.
-- Put a fact under `STATUS:` and an intention under `PLAN:`. When both appear, `STATUS:` comes first.
-- Do not bury a need-you ask inside a status paragraph. When `NEED YOU:` appears with the others, put it first, then `STATUS:`, then `PLAN:`.
+- Put a fact under `STATUS:` and an intention under `PLAN:`. When both appear and no edit was made, `STATUS:` comes first.
+- When a reply reports an edit, lead with `EDIT:` and summarize what changed. `NEED YOU:` still comes first when the reply is blocked. Then `EDIT:`, then `STATUS:`, then `PLAN:`.
+- Do not bury a need-you ask inside a status paragraph.
 - Prefer one short labeled block over long prose. Policy.
-- Product UI collapsible/tool dropdowns cannot be color-coded or fully suppressed by agents. Minimize user-facing noise: don't paste huge tool dumps; keep `STATUS:` and `PLAN:` lines short so the label is what they scan. Policy.
+- Product UI collapsible/tool dropdowns cannot be color-coded or fully suppressed by agents. Don't paste huge tool dumps, and keep the label line short. Policy.
 
 ## Section use in large docs
 
