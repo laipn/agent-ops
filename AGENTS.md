@@ -302,7 +302,7 @@ The runner works best for repeatable, batchable background work split into many 
 - Keep short status, FAQ answers, and pure background worker reports that need no human steering in the current session.
 - Do not spawn a new session for every minor update or when a background worker with no human conversation is enough.
 - If the human never engages and that session's purpose sits idle for a while, stop or archive it. Do not leave unused sessions open forever.
-- When a session or tab was opened for a bounded purpose (e.g. a gate decision, a one-shot land, a side investigation) and that purpose is done — landed, decided, or clearly abandoned — and the human was using it, tell them they can close that session/tab. Use a `DONE: Task.` line that says so explicitly (e.g. `DONE: Close this tab. This tab's purpose is finished — you can close it.`).
+- When a session or tab was opened for a bounded purpose (e.g. a gate decision, a one-shot land, a side investigation) and that purpose is done — landed, decided, or clearly abandoned — and the human was using it, tell them they can close that session/tab. Use a `DONE: [Task](https://cursor.com/agents/<id>):` line that says so explicitly (e.g. `DONE: [Close this tab](https://cursor.com/agents/<id>): This tab's purpose is finished — you can close it.`).
 - Do not ask them to close the main ongoing coordinator thread.
 - Do not nag; one clear notice when the purpose completes is enough.
 - Policy.
@@ -313,23 +313,23 @@ The runner works best for repeatable, batchable background work split into many 
 
 ## Human-facing messages
 
-- Lead every user-visible reply with one of these labels on its own first line (or as the first words). Every prefix ends with a colon, then the task name, then a period, and the sentence follows. Form: `PREFIX: Task.`
-  - Example: `STATUS: Broken PPV diagram. The Find skipped joins diagram still fails on GitHub.`
-  - `STATUS: Task.` — what is already true.
-  - `PLAN: Task.` — what is intended or started but not yet confirmed.
-  - `EDIT: Task.` — when an edit is made, lead with `EDIT: Task.` and summarize what changed.
-  - `NEED YOU: Task.` — blocked on a human decision or answer. Stays first when blocked.
-  - `CLARIFICATION: Task.` — a question that does not stop the work.
-  - `WARNING: Task.` — something suspected to be an issue. Lead with `WARNING: Task.` when not blocked.
-  - `ANSWER: Task.` — the reply answers a question. Lead with `ANSWER: Task.` unless blocked or carrying a warning. `ANSWER: Task.` marks the sentence that answers the question.
-  - `FOLLOW UP: Task.` — an optional next step that does not need an answer. `PLAN: Task.` stays for work already intended or started.
-  - `DONE: Task.` — deliverable finished.
-- Use `SUMMARY: Task.` only after a long reply, the short version at the end.
-- When `STATUS: Task.` and `PLAN: Task.` both appear, `STATUS: Task.` comes first.
-- Do not bury a need-you ask inside a status paragraph. If both appear, put `NEED YOU: Task.` first, then `STATUS: Task.` for the rest.
-- When a reply is blocked, put `NEED YOU: Task.` first, even if the reply also answers a question, carries a warning, or makes an edit.
+- Lead every user-visible reply with one of these labels on its own first line (or as the first words). Every prefix is the label, then a colon, then the task name as a markdown link to the worker chat for that task, then a colon, and the sentence follows. Form: `Prefix: [Task](https://cursor.com/agents/<id>):`
+  - Example: `STATUS: [Broken PPV diagram](https://cursor.com/agents/<id>): The diagram still fails on GitHub.`
+  - `STATUS: [Task](https://cursor.com/agents/<id>):` — what is already true.
+  - `PLAN: [Task](https://cursor.com/agents/<id>):` — what is intended or started but not yet confirmed.
+  - `EDIT: [Task](https://cursor.com/agents/<id>):` — when an edit is made, lead with `EDIT: [Task](https://cursor.com/agents/<id>):` and summarize what changed.
+  - `NEED YOU: [Task](https://cursor.com/agents/<id>):` — blocked on a human decision or answer. Stays first when blocked.
+  - `CLARIFICATION: [Task](https://cursor.com/agents/<id>):` — a question that does not stop the work.
+  - `WARNING: [Task](https://cursor.com/agents/<id>):` — something suspected to be an issue. Lead with `WARNING: [Task](https://cursor.com/agents/<id>):` when not blocked.
+  - `ANSWER: [Task](https://cursor.com/agents/<id>):` — the reply answers a question. Lead with `ANSWER: [Task](https://cursor.com/agents/<id>):` unless blocked or carrying a warning. `ANSWER: [Task](https://cursor.com/agents/<id>):` marks the sentence that answers the question.
+  - `FOLLOW UP: [Task](https://cursor.com/agents/<id>):` — an optional next step that does not need an answer. `PLAN: [Task](https://cursor.com/agents/<id>):` stays for work already intended or started.
+  - `DONE: [Task](https://cursor.com/agents/<id>):` — deliverable finished.
+- Use `SUMMARY: [Task](https://cursor.com/agents/<id>):` only after a long reply, the short version at the end.
+- When `STATUS: [Task](https://cursor.com/agents/<id>):` and `PLAN: [Task](https://cursor.com/agents/<id>):` both appear, `STATUS: [Task](https://cursor.com/agents/<id>):` comes first.
+- Do not bury a need-you ask inside a status paragraph. If both appear, put `NEED YOU: [Task](https://cursor.com/agents/<id>):` first, then `STATUS: [Task](https://cursor.com/agents/<id>):` for the rest.
+- When a reply is blocked, put `NEED YOU: [Task](https://cursor.com/agents/<id>):` first, even if the reply also answers a question, carries a warning, or makes an edit.
 - Prefer one short labeled block over long prose. Policy.
-- Product UI collapsible/tool dropdowns cannot be color-coded or fully suppressed by agents. Minimize user-facing noise: don't paste huge tool dumps; keep `STATUS: Task.` lines short so the label is what they scan. Policy.
+- Product UI collapsible/tool dropdowns cannot be color-coded or fully suppressed by agents. Minimize user-facing noise: don't paste huge tool dumps; keep `STATUS: [Task](https://cursor.com/agents/<id>):` lines short so the label is what they scan. Policy.
 
 ## Section use in large docs
 
