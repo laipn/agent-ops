@@ -313,15 +313,20 @@ The runner works best for repeatable, batchable background work split into many 
 
 ## Human-facing messages
 
-- Lead every user-visible reply with one of these labels on its own first line (or as the first words):
-  - `STATUS:` — FYI only; no reply needed.
-  - `NEED YOU:` — blocked on a human decision or answer; wait.
-  - `DONE:` — deliverable finished; reply optional.
-  - `WARNING:` — something the agent suspects might be an issue.
-  - `ANSWER:` — the reply answers a question.
-- Every reply prefix ends with a colon, including `NEED YOU:`.
+- Lead every user-visible reply with one of these labels on its own first line (or as the first words). Every prefix ends with a colon:
+  - `STATUS:` — what is already true.
+  - `PLAN:` — what is intended or started but not yet confirmed.
+  - `EDIT:` — when an edit is made, lead with `EDIT:` and summarize what changed.
+  - `NEED YOU:` — blocked on a human decision or answer. Stays first when blocked.
+  - `CLARIFICATION:` — a question that does not stop the work.
+  - `WARNING:` — something suspected to be an issue. Lead with `WARNING:` when not blocked.
+  - `ANSWER:` — the reply answers a question. Lead with `ANSWER:` unless blocked or carrying a warning. `ANSWER:` marks the sentence that answers the question.
+  - `FOLLOW UP:` — an optional next step that does not need an answer. `PLAN:` stays for work already intended or started.
+  - `DONE:` — deliverable finished.
+- Use `SUMMARY:` only after a long reply, the short version at the end.
+- When `STATUS:` and `PLAN:` both appear, `STATUS:` comes first.
 - Do not bury a need-you ask inside a status paragraph. If both appear, put `NEED YOU:` first, then `STATUS:` for the rest.
-- When a reply is blocked, put `NEED YOU:` first, even if the reply also answers a question or carries a warning. When a reply is not blocked and something is suspected to be an issue, lead with `WARNING:`. When a reply answers a question and is not blocked and nothing is suspected to be an issue, lead with `ANSWER:`.
+- When a reply is blocked, put `NEED YOU:` first, even if the reply also answers a question, carries a warning, or makes an edit.
 - Prefer one short labeled block over long prose. Policy.
 - Product UI collapsible/tool dropdowns cannot be color-coded or fully suppressed by agents. Minimize user-facing noise: don't paste huge tool dumps; keep `STATUS:` lines short so the label is what they scan. Policy.
 
