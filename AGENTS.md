@@ -317,7 +317,9 @@ The runner works best for repeatable, batchable background work split into many 
   - `STATUS:` — FYI only; no reply needed.
   - `NEED YOU:` — blocked on a human decision or answer; wait.
   - `DONE:` — deliverable finished; reply optional.
+  - `WARNING:` — something the agent suspects might be an issue.
 - Do not bury a need-you ask inside a status paragraph. If both appear, put `NEED YOU:` first, then `STATUS:` for the rest.
+- When a reply is blocked, put `NEED YOU:` first, even if the reply also carries a warning. When a reply is not blocked and something is suspected to be an issue, lead with `WARNING:`.
 - Prefer one short labeled block over long prose. Policy.
 - Product UI collapsible/tool dropdowns cannot be color-coded or fully suppressed by agents. Minimize user-facing noise: don't paste huge tool dumps; keep STATUS lines short so the label is what they scan. Policy.
 
