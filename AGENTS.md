@@ -315,8 +315,8 @@ The runner works best for repeatable, batchable background work split into many 
 
 - Lead every user-visible reply with one of these labels on its own first line (or as the first words). Every prefix is the label, then a colon, then the task name as a markdown link to the worker chat for that task, then a colon, and the sentence follows. Form: `Prefix: [Task](https://cursor.com/agents/<id>):`
   - Example: `STATUS: [Broken PPV diagram](https://cursor.com/agents/<id>): The diagram still fails on GitHub.`
-  - `STATUS: [Task](https://cursor.com/agents/<id>):` — what is already true.
-  - `PLAN: [Task](https://cursor.com/agents/<id>):` — what is intended or started but not yet confirmed.
+  - `STATUS: [Task](https://cursor.com/agents/<id>):` — a finished fact.
+  - `PLAN: [Task](https://cursor.com/agents/<id>):` — what is intended or started but not yet confirmed. If a sentence describes work still running, use `PLAN`.
   - `EDIT: [Task](https://cursor.com/agents/<id>):` — when an edit is made, lead with `EDIT: [Task](https://cursor.com/agents/<id>):` and summarize what changed.
   - `NEED YOU: [Task](https://cursor.com/agents/<id>):` — blocked on a human decision or answer. Stays first when blocked.
   - `CLARIFICATION: [Task](https://cursor.com/agents/<id>):` — a question that does not stop the work.
@@ -325,6 +325,7 @@ The runner works best for repeatable, batchable background work split into many 
   - `FOLLOW UP: [Task](https://cursor.com/agents/<id>):` — an optional next step that does not need an answer. `PLAN: [Task](https://cursor.com/agents/<id>):` stays for work already intended or started.
   - `DONE: [Task](https://cursor.com/agents/<id>):` — deliverable finished.
 - Use `SUMMARY: [Task](https://cursor.com/agents/<id>):` only after a long reply, the short version at the end.
+- If a sentence describes work still running, use `PLAN`. Use `STATUS` only for a finished fact.
 - When `STATUS: [Task](https://cursor.com/agents/<id>):` and `PLAN: [Task](https://cursor.com/agents/<id>):` both appear, `STATUS: [Task](https://cursor.com/agents/<id>):` comes first.
 - Do not bury a need-you ask inside a status paragraph. If both appear, put `NEED YOU: [Task](https://cursor.com/agents/<id>):` first, then `STATUS: [Task](https://cursor.com/agents/<id>):` for the rest.
 - When a reply is blocked, put `NEED YOU: [Task](https://cursor.com/agents/<id>):` first, even if the reply also answers a question, carries a warning, or makes an edit.
