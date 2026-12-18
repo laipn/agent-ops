@@ -298,6 +298,7 @@ The runner works best for repeatable, batchable background work split into many 
 - Brief the new session in the kickoff so it can start without them.
 - Act as soon as the split is clear. Do not wait for the human to ask.
 - Concrete fork trigger: when a design or decision is settled and the next work is a long autonomous land (BUILD/FF, a serial queue, a rebuild) while this tab still has other Q&A or steering, create that session now. Do not keep the land in the same tab until the human asks to fork.
+- When the human requests a new task while this session still has work in progress, start a new session to finish that current work, and take the new task in this session. Do this in particular when the new task would mean suspending the current work. The new session is a Project child / worker with its own chat URL, briefed so it can finish without them.
 - Keep short status, FAQ answers, and pure background worker reports that need no human steering in the current session.
 - Do not spawn a new session for every minor update or when a background worker with no human conversation is enough.
 - If the human never engages and that session's purpose sits idle for a while, stop or archive it. Do not leave unused sessions open forever.
