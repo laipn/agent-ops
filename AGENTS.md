@@ -324,6 +324,8 @@ The runner works best for repeatable, batchable background work split into many 
   - `ANSWER: [Task](https://cursor.com/agents/<id>):` — the reply answers a question. Lead with `ANSWER: [Task](https://cursor.com/agents/<id>):` unless blocked or carrying a warning. `ANSWER: [Task](https://cursor.com/agents/<id>):` marks the sentence that answers the question.
   - `FOLLOW UP: [Task](https://cursor.com/agents/<id>):` — an optional next step that does not need an answer. `PLAN: [Task](https://cursor.com/agents/<id>):` stays for work already intended or started.
   - `DONE: [Task](https://cursor.com/agents/<id>):` — when a task ends, the reply uses `DONE`. When a task or deliverable is finished, use `DONE`.
+- A CLARIFICATION line ends with a question mark.
+- A FOLLOW UP line ends with a question mark.
 - Use `SUMMARY: [Task](https://cursor.com/agents/<id>):` only after a long reply, the short version at the end.
 - If a sentence describes work still running, use `PLAN`. Use `STATUS` only for a finished fact that is not the finish itself.
 - When a task ends, the reply uses `DONE`. When a task or deliverable is finished, use `DONE`. Use `STATUS` only for a fact that is not the finish itself.
