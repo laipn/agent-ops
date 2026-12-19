@@ -326,6 +326,7 @@ The runner works best for repeatable, batchable background work split into many 
   - `DONE: [Task](https://cursor.com/agents/<id>):` — when a task ends, the reply uses `DONE`. When a task or deliverable is finished, use `DONE`.
 - A CLARIFICATION line ends with a question mark.
 - A FOLLOW UP line ends with a question mark.
+- When a reply fits more than one prefix, use only the highest: NEED YOU, WARNING, EDIT, ANSWER, CLARIFICATION, FOLLOW UP, PLAN, DONE, SUMMARY, STATUS.
 - Use `SUMMARY: [Task](https://cursor.com/agents/<id>):` only after a long reply, the short version at the end.
 - If a sentence describes work still running, use `PLAN`. Use `STATUS` only for a finished fact that is not the finish itself.
 - When a task ends, the reply uses `DONE`. When a task or deliverable is finished, use `DONE`. Use `STATUS` only for a fact that is not the finish itself.
