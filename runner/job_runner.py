@@ -1,4 +1,6 @@
-# Hidden lane-based job runner v6.0.3.
+# Hidden lane-based job runner v6.0.4.
+# v6.0.4: CPU LANE MATCHES THE MACHINE. The cpu lane runs as many jobs at once as the machine has CPUs, read with
+#    os.cpu_count() at startup (1 when that count cannot be read). The resolve lane stays at 1. The old cpu limit was 2.
 # v6.0.3: GPU worker ceiling 32. RUNNER_GPU_MAX_WORKERS defaults to 32. The probe still adds one worker at a time and
 #    stops at overload or saturation, so 32 is the most it may reach, not a target.
 # v6.0.0: ADAPTIVE GPU WORKERS. The gpu lane no longer estimates graphics memory. Each gpu job kind keeps its own worker count,
@@ -135,7 +137,7 @@
 #    resolve : anything driving the Resolve scripting API; one at a time.
 #    gpu     : CUDA work (whisper, pyannote, demucs, ollama, vision). Since v6.0.0 how many run at once is the active kind's adaptive
 #              num_workers (see v6.0.0). "# runner-vram-gb: N" (default 4) is used only for the Goose preempt check.
-#    cpu     : ffmpeg analysis, downloads, file ops; up to 2 at a time.
+#    cpu     : ffmpeg analysis, downloads, file ops; as many at a time as the machine has CPUs (os.cpu_count()).
 #    (none)  : "exclusive": starts only when it is first in the queue and every lane is idle, and blocks all other jobs while it runs,
 #              so untagged jobs behave exactly as under v3.
 #  Different lanes run at the same time. Inside a lane jobs start in file-time order. An exclusive job is a barrier: jobs queued after it
@@ -172,7 +174,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v6.0.3"
+VER="v6.0.4"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -185,7 +187,11 @@ def _gpu_cap():
     try: n=int(v)
     except Exception: return None
     return n if n>0 else None
-LANE_LIMITS={"resolve":1,"gpu":_gpu_cap(),"cpu":2}
+def _cpu_cap():
+    """cpu-lane job count: as many as the machine has CPUs. 1 when os.cpu_count() cannot read a positive count."""
+    n=os.cpu_count()
+    return n if n and n>0 else 1
+LANE_LIMITS={"resolve":1,"gpu":_gpu_cap(),"cpu":_cpu_cap()}
 # v5.5.0 rule tags
 BUILD_PATH=_cfg("build_path","RUNNER_BUILD_PATH",os.path.join(HOME_DIR,".selects","skills","stream-build","BUILD.md"))
 VOD_WORK=_cfg("vod_work","RUNNER_VOD_WORK",os.path.join(HOME_DIR,"VOD-work"))
