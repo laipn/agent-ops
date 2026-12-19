@@ -1,4 +1,13 @@
-# Hidden lane-based job runner v6.0.3.
+# Hidden lane-based job runner v6.0.4.
+# v6.0.4: THE LOCK WAITS ON THE RESOURCE THAT TRIPPED IT. A swapping lock records available system RAM
+#    (locked_ram_avail_mb) and stays locked until available RAM is RUNNER_UNLOCK_FREE_RAM_JUMP_MB (default 2048) MB higher.
+#    A shared-GPU-memory lock records that shared memory (locked_shared_mb) and stays locked until it is at or under
+#    RUNNER_UNLOCK_SHARED_MB (default half of RUNNER_SHARED_SPILL_MB). A CUDA out-of-memory lock, and an Ollama spill,
+#    record free VRAM (locked_free_vram_mb) and stay locked until free VRAM is RUNNER_UNLOCK_FREE_VRAM_JUMP_MB higher.
+#    Out-of-memory text that says the process needs more system memory is a swapping lock. A later signal adds its own
+#    resource, and every recorded resource has to ease. A lock from before v6.0.4 has only locked_free_vram_mb and still
+#    waits on free VRAM. The 30m idle unlock stays. The 1h limit unlocks only when that resource cannot be read; while the
+#    reading says it is still tight, the hour does not raise num_workers.
 # v6.0.3: GPU worker ceiling 32. RUNNER_GPU_MAX_WORKERS defaults to 32. The probe still adds one worker at a time and
 #    stops at overload or saturation, so 32 is the most it may reach, not a target.
 # v6.0.0: ADAPTIVE GPU WORKERS. The gpu lane no longer estimates graphics memory. Each gpu job kind keeps its own worker count,
@@ -46,12 +55,11 @@
 #    OOM counts as the removed worker: num_workers drops to the count still running, nothing else is killed, and the job is requeued.
 #    A job is requeued at most RUNNER_GPU_REQUEUE_MAX (3) times; after that it ends as failed. A requeued run sends no webhook.
 #    LOCK: every overload signal locks the kind's ceiling at the num_workers it leaves, whether or not a probe window was open, and
-#    closes the probe window. A locked kind never probes num_workers + 1; it keeps running up to num_workers jobs. It unlocks when
-#    live free VRAM (nvidia-smi) is at least RUNNER_UNLOCK_FREE_VRAM_JUMP_MB (2048) MB above locked_free_vram_mb, or when the kind has
-#    had no running or queued jobs for RUNNER_UNLOCK_IDLE_S (1800 s), or RUNNER_UNLOCK_AFTER_S (3600 s) after locked_at, even while
-#    a batch keeps running. Unlocking clears the lock fields. When free VRAM is unreadable
-#    at lock time, the lock records no free VRAM and only the idle rule unlocks it. The runner checks unlocks every
-#    RUNNER_UNLOCK_CHECK_S (10 s), also while no gpu job runs. num_workers itself never halves.
+#    closes the probe window. A locked kind never probes num_workers + 1; it keeps running up to num_workers jobs. Which resource
+#    has to ease is the signal that tripped the lock (v6.0.4, above). The kind also unlocks after RUNNER_UNLOCK_IDLE_S (1800 s)
+#    with no running or queued jobs, or RUNNER_UNLOCK_AFTER_S (3600 s) after locked_at when the resource cannot be read.
+#    Unlocking clears the lock fields. The runner checks unlocks every RUNNER_UNLOCK_CHECK_S (10 s), also while no gpu job runs.
+#    num_workers itself never halves.
 #    FLOOR: with one job of the kind running the runner never kills. It writes "GPU OVERLOAD AT FLOOR" to runner.log and the job log
 #    and notifies ("overload_floor") at most once per RUNNER_FLOOR_WARN_S (600 s) per kind, for example when the Ollama model itself
 #    spilled or one worker swaps, and lets the job finish. A hard OOM exit still ends and is requeued as above.
@@ -172,7 +180,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v6.0.3"
+VER="v6.0.4"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -604,6 +612,7 @@ def _envf(name,default):
 GPU_MAX_WORKERS=max(1,_gpu_cap() or int(_envf("RUNNER_GPU_MAX_WORKERS",32)))
 PROBE_COOLDOWN_S=_envf("RUNNER_PROBE_COOLDOWN_S",30)
 UNLOCK_JUMP_MB=_envf("RUNNER_UNLOCK_FREE_VRAM_JUMP_MB",2048)
+UNLOCK_RAM_JUMP_MB=_envf("RUNNER_UNLOCK_FREE_RAM_JUMP_MB",UNLOCK_JUMP_MB)
 UNLOCK_IDLE_S=_envf("RUNNER_UNLOCK_IDLE_S",1800)
 UNLOCK_CHECK_S=_envf("RUNNER_UNLOCK_CHECK_S",10)
 UNLOCK_AFTER_S=_envf("RUNNER_UNLOCK_AFTER_S",3600)
@@ -616,6 +625,7 @@ UTIL_MIN_SAMPLES=4
 SETTLE_S=_envf("RUNNER_OVERLOAD_SETTLE_S",20)
 SWAP_LOAD=96.0; SWAP_S=16.0
 SHARED_MB=_envf("RUNNER_SHARED_SPILL_MB",512)
+UNLOCK_SHARED_MB=_envf("RUNNER_UNLOCK_SHARED_MB",SHARED_MB/2.0)
 SHARED_S=_envf("RUNNER_SHARED_SPILL_S",16)
 OL_EVERY_S=10.0
 REQUEUE_MAX=int(_envf("RUNNER_GPU_REQUEUE_MAX",3))
@@ -629,7 +639,7 @@ KILLREQ={}   # running gpu job -> why the runner kills it (overload, newest work
 CHANGED={}   # kind -> last time a job of it started or was killed
 FLOORLOG={}  # kind -> last floor warning time
 GPU_SAMPLES=[]
-SIG={"swap_since":None,"ram_load":None,"shared_since":None,"shared_mb":0.0,"shared_per":{},"ol_base":set(),"ol_new":None,"ol_t":0.0,"settle_until":0.0}
+SIG={"swap_since":None,"ram_load":None,"shared_since":None,"shared_mb":0.0,"shared_read":True,"shared_per":{},"ol_base":set(),"ol_new":None,"ol_t":0.0,"settle_until":0.0}
 SHARED_LOGGED=[False]
 def load_wstate():
     try:
@@ -642,7 +652,56 @@ def load_wstate():
         if isinstance(k,dict):
             k["probing"]=False; k["probe_until"]=0.0
             for f in ("probe_backoff_s","next_probe_at"): k.pop(f,None)   # v6.0.0 backoff fields
+    _migrate_lock_reasons(s)
     return s
+def _line_clock(text):
+    try: return time.mktime(time.strptime(text,"%Y-%m-%d %H:%M:%S"))
+    except Exception: return None
+def _overload_metric(status,text):
+    """Resource named by one GPU OVERLOAD line. A floor line has no status word, so the message is read instead.
+    Kept free of lock_metric: migration runs while the module is still loading."""
+    ram=re.search(r"system RAM|STATUS_NO_MEMORY|\bMemoryError\b|requires more system memory|paging file",text or "",re.I)
+    if status=="swap" or (status in ("oom","") and ram): return "ram"
+    if status=="shared_spill": return "shared"
+    if status=="spill": return "free_vram"
+    if status=="oom": return "free_vram"
+    if re.search(r"shared GPU memory|shared memory",text or "",re.I): return "shared"
+    if ram: return "ram"
+    if re.search(r"Ollama spilled|CUDA|out-of-memory|out of memory",text or "",re.I): return "free_vram"
+    return None
+def _migrate_lock_reasons(s):
+    """A lock from before v6.0.4 stored only free VRAM. Every GPU OVERLOAD line for that kind at or after locked_at, including a floor line, adds its resource. A line with no clock, or from before the lock, is left out. With no such line the stored free-VRAM baseline stays."""
+    global MIGRATED
+    pending=[(kd,k) for kd,k in s["kinds"].items() if isinstance(k,dict) and k.get("locked") and not k.get("lock_needs")]
+    if not pending: return
+    try:
+        with open(RL,"rb") as f:
+            f.seek(0,2); n=f.tell(); f.seek(max(0,n-50000000)); txt=f.read().decode("utf-8","replace")
+    except Exception: return
+    for kd,k in pending:
+        found=[]
+        rx=re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) GPU OVERLOAD (\w+) kind=%s: (.*)$"%re.escape(kd),re.M)
+        fx=re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) GPU OVERLOAD AT FLOOR kind=%s: (.*)$"%re.escape(kd),re.M)
+        locked_at=float(k.get("locked_at") or 0)
+        for m in rx.finditer(txt):
+            if m.group(2)=="AT": continue
+            ts=_line_clock(m.group(1))
+            if ts is None or ts<locked_at-2: continue
+            metric=_overload_metric(m.group(2),m.group(3))
+            if metric and metric not in found: found.append(metric)
+        for m in fx.finditer(txt):
+            ts=_line_clock(m.group(1))
+            if ts is None or ts<locked_at-2: continue
+            metric=_overload_metric("",m.group(2))
+            if metric and metric not in found: found.append(metric)
+        if not found: continue
+        k["lock_needs"]=found; MIGRATED=True
+        if "ram" in found and k.get("locked_ram_avail_mb") is None: k["locked_ram_pending"]=True
+        if "shared" in found and k.get("locked_shared_mb") is None: k["locked_shared_pending"]=True
+        if "free_vram" in found and k.get("locked_free_vram_mb") is None and not k.get("locked_free_pending"): k["locked_free_pending"]=True
+        if "free_vram" not in found:
+            k.pop("locked_free_vram_mb",None); k.pop("locked_free_pending",None)
+MIGRATED=False
 WS=load_wstate()
 def save_wstate():
     try:
@@ -651,6 +710,7 @@ def save_wstate():
             with open(tmp,"w",encoding="utf-8") as f: json.dump(WS,f,indent=1)
             os.replace(tmp,WSTATE)
     except Exception as e: rlog("gpu workers: could not save %s (%s)"%(WSTATE,type(e).__name__))
+if MIGRATED: save_wstate()
 def gpu_sample():
     """{'used','free','total','util'} in MB/% for the largest GPU, or None."""
     fake=os.environ.get("RUNNER_FAKE_VRAM_FREE_MB")
@@ -823,11 +883,95 @@ def overload_now():
     if SHARED_MB>0 and SIG.get("shared_mb",0)>SHARED_MB: return "%.0f MB shared GPU memory in use by gpu jobs"%SIG["shared_mb"]
     if SIG.get("ol_new"): return "Ollama spilled: "+"; ".join(SIG["ol_new"])
     return None
+def lock_metric(status,msg):
+    """Which resource has to ease before num_workers may rise: ram, free_vram, or shared."""
+    if status=="swap": return "ram"
+    if status=="shared_spill": return "shared"
+    if status=="oom" and re.search(r"requires more system memory|\bMemoryError\b|STATUS_NO_MEMORY|paging file",msg or "",re.I): return "ram"
+    return "free_vram"
+def lock_needs_of(k):
+    """Metrics this lock is waiting on. A lock from before v6.0.4 has only locked_free_vram_mb, so it waits on free VRAM."""
+    needs=k.get("lock_needs")
+    if isinstance(needs,list) and needs: return [x for x in needs if x in ("ram","free_vram","shared")]
+    if k.get("locked"): return ["free_vram"]
+    return []
+def tight_free_vram(smp):
+    """Lowest recent free VRAM, so an OOM noticed after the process exits still records the tighter reading from before the release."""
+    vals=[]
+    if smp and smp.get("free") is not None: vals.append(float(smp["free"]))
+    for s in GPU_SAMPLES:
+        if s.get("free") is not None: vals.append(float(s["free"]))
+    return min(vals) if vals else None
+def snapshot_lock(k,metric):
+    """Record the baseline of <metric> the first time this lock names it. A later signal keeps the first baseline.
+    A lock from before v6.0.4 keeps its stored free-VRAM baseline when a new signal is added."""
+    if not k.get("lock_needs") and k.get("locked") and (k.get("locked_free_vram_mb") is not None or k.get("locked_free_pending")):
+        k["lock_needs"]=["free_vram"]
+    needs=list(k.get("lock_needs") or [])
+    if metric in needs: return
+    if metric=="ram":
+        m=mem_status()
+        if m is None: k["locked_ram_pending"]=True
+        else: k["locked_ram_avail_mb"]=float(m["avail"]); k.pop("locked_ram_pending",None)
+    elif metric=="shared":
+        mb=SIG.get("shared_mb") if SIG.get("shared_read",True) else None
+        if mb is None or float(mb)<=UNLOCK_SHARED_MB: k["locked_shared_pending"]=True
+        else: k["locked_shared_mb"]=float(mb); k.pop("locked_shared_pending",None)
+    else:
+        base=tight_free_vram(gpu_sample())
+        if base is None: k["locked_free_pending"]=True
+        else: k["locked_free_vram_mb"]=base; k.pop("locked_free_pending",None)
+    needs.append(metric); k["lock_needs"]=needs
+def metric_state(k,metric,free,ram,shared):
+    """True when <metric> has eased enough to raise num_workers, False when it has not, None when it cannot be read.
+    The first reading after an unreadable lock becomes the baseline and is not a recovery."""
+    if metric=="ram":
+        if k.get("locked_ram_pending") and ram is not None and k.get("locked_ram_avail_mb") is None:
+            k["locked_ram_avail_mb"]=float(ram["avail"]); k.pop("locked_ram_pending",None); return False
+        base=k.get("locked_ram_avail_mb")
+        if base is None or ram is None: return None
+        return float(ram["avail"])>=float(base)+UNLOCK_RAM_JUMP_MB
+    if metric=="shared":
+        if k.get("locked_shared_pending") and k.get("locked_shared_mb") is None:
+            if shared is None or float(shared)<=UNLOCK_SHARED_MB: return None
+            k["locked_shared_mb"]=float(shared); k.pop("locked_shared_pending",None); return False
+        base=k.get("locked_shared_mb")
+        if base is None or shared is None: return None
+        return float(shared)<=UNLOCK_SHARED_MB and float(shared)<float(base)
+    if k.get("locked_free_pending") and free is not None and k.get("locked_free_vram_mb") is None:
+        k["locked_free_vram_mb"]=float(free); k.pop("locked_free_pending",None); return False
+    base=k.get("locked_free_vram_mb")
+    if base is None or free is None: return None
+    return float(free)>=float(base)+UNLOCK_JUMP_MB
+def lock_text(k):
+    """The parenthetical on a ceiling-locked refusal: which resource has to ease, and the idle unlock."""
+    bits=[]
+    for metric in lock_needs_of(k):
+        if metric=="ram":
+            b=k.get("locked_ram_avail_mb")
+            bits.append("system RAM was unreadable" if b is None else "system RAM available then %.0f MB; unlocks when %.0f MB more is available"%(float(b),UNLOCK_RAM_JUMP_MB))
+        elif metric=="shared":
+            b=k.get("locked_shared_mb")
+            bits.append("shared GPU memory was unreadable" if b is None else "shared GPU memory then %.0f MB; unlocks when it is at or under %.0f MB"%(float(b),UNLOCK_SHARED_MB))
+        else:
+            b=k.get("locked_free_vram_mb")
+            bits.append("free VRAM was unreadable" if b is None else "free VRAM then %.0f MB; unlocks at %.0f MB more"%(float(b),UNLOCK_JUMP_MB))
+    if not bits: return " (unlocks after %gs idle or %gs when the resource cannot be read)"%(UNLOCK_IDLE_S,UNLOCK_AFTER_S)
+    return " ("+"; ".join(bits)+"; or after %gs idle)"%UNLOCK_IDLE_S
+def resource_why(k,needs,free,ram,shared):
+    bits=[]
+    for metric in needs:
+        if metric=="ram": bits.append("available system RAM rose from %.0f to %.0f MB"%(float(k["locked_ram_avail_mb"]),float(ram["avail"])))
+        elif metric=="shared": bits.append("shared GPU memory fell from %.0f to %.0f MB"%(float(k["locked_shared_mb"]),float(shared)))
+        else: bits.append("free VRAM rose from %.0f to %.0f MB"%(float(k["locked_free_vram_mb"]),float(free)))
+    return "; ".join(bits)
+def clear_lock(k):
+    for f in ("locked_at","locked_free_vram_mb","locked_free_pending","locked_workers","idle_since","lock_needs","locked_ram_avail_mb","locked_ram_pending","locked_shared_mb","locked_shared_pending"): k.pop(f,None)
+    k["locked"]=False
 def probe_ok(kind,k,n,now):
     """(True, note) when the active kind may probe num_workers + 1 now, else (False, why not)."""
     if k["num_workers"]>=kmax(kind): return False,("an unknown kind runs one job at a time" if kind=="unknown" else "at the ceiling of %d workers"%kmax(kind))
-    if k.get("locked") and k["num_workers"]>=int(k.get("locked_workers") or k["num_workers"]): return False,"ceiling locked at %d since %s%s"%(k["num_workers"],time.strftime("%H:%M:%S",time.localtime(float(k.get("locked_at") or 0))),
-        (" (free VRAM then %.0f MB; unlocks at %.0f MB more, or after %gs idle or %gs locked)"%(float(k["locked_free_vram_mb"]),UNLOCK_JUMP_MB,UNLOCK_IDLE_S,UNLOCK_AFTER_S)) if k.get("locked_free_vram_mb") is not None else (" (free VRAM was unreadable; unlocks after %gs idle or %gs locked)"%(UNLOCK_IDLE_S,UNLOCK_AFTER_S)))
+    if k.get("locked") and k["num_workers"]>=int(k.get("locked_workers") or k["num_workers"]): return False,"ceiling locked at %d since %s%s"%(k["num_workers"],time.strftime("%H:%M:%S",time.localtime(float(k.get("locked_at") or 0))),lock_text(k))
     if k.get("probing"): return False,"probe window open for %.0fs more"%max(0.0,float(k.get("probe_until") or 0)-now)
     lp_=float(k.get("last_probe_at") or 0)
     if lp_ and now-lp_<PROBE_COOLDOWN_S: return False,"next probe in %.0fs (fixed cooldown %gs)"%(PROBE_COOLDOWN_S-(now-lp_),PROBE_COOLDOWN_S)
@@ -895,7 +1039,7 @@ def queued_gpu_kinds():
         except Exception: pass
     return out
 def unlock_tick(now=None,force=False):
-    """v6.0.1: track idle time of locked kinds and unlock them on a free-VRAM jump, after UNLOCK_IDLE_S idle, or UNLOCK_AFTER_S after the lock. Never raises."""
+    """Unlock a locked kind when every resource that tripped it has eased, after UNLOCK_IDLE_S idle, or UNLOCK_AFTER_S after the lock when a resource cannot be read. Never raises."""
     now=time.time() if now is None else now
     if not force and now-LAST_UNLOCK_CHECK[0]<UNLOCK_CHECK_S: return
     LAST_UNLOCK_CHECK[0]=now
@@ -904,7 +1048,9 @@ def unlock_tick(now=None,force=False):
         if not locked: return
         busy=set(g["kind"] for _,g in gpu_running())|queued_gpu_kinds()
         with STATE: busy|=set(g["kind"] for g in GJ.values())
-        smp=gpu_sample(); free=(smp or {}).get("free"); logs=[]
+        smp=gpu_sample(); free=(smp or {}).get("free"); ram=mem_status()
+        shared=SIG.get("shared_mb") if SIG.get("shared_read",True) else None
+        logs=[]
         with CTRL:
             changed=False
             for kd in locked:
@@ -922,19 +1068,18 @@ def unlock_tick(now=None,force=False):
                 if not k.get("locked"): continue
                 if kd in busy: k.pop("idle_since",None)
                 elif k.get("idle_since") is None: k["idle_since"]=now; changed=True
-                why=None
-                base=k.get("locked_free_vram_mb")
-                if base is None and free is not None and k.get("locked_free_pending"):
-                    k["locked_free_vram_mb"]=float(free); k.pop("locked_free_pending",None); changed=True
-                elif base is not None and free is not None and float(free)>=float(base)+UNLOCK_JUMP_MB:
-                    why="free VRAM rose from %.0f to %.0f MB"%(float(base),float(free))
+                needs=lock_needs_of(k)
+                before=tuple(k.get(f) for f in ("locked_ram_pending","locked_shared_pending","locked_free_pending","locked_ram_avail_mb","locked_shared_mb","locked_free_vram_mb"))
+                states=[metric_state(k,metric,free,ram,shared) for metric in needs]
+                if before!=tuple(k.get(f) for f in ("locked_ram_pending","locked_shared_pending","locked_free_pending","locked_ram_avail_mb","locked_shared_mb","locked_free_vram_mb")): changed=True
+                why=resource_why(k,needs,free,ram,shared) if states and all(s is True for s in states) else None
+                hot=any(s is False for s in states)
                 if why is None and k.get("idle_since") is not None and now-float(k["idle_since"])>=UNLOCK_IDLE_S:
                     why="idle (no running or queued jobs) for %.0f min"%((now-float(k["idle_since"]))/60.0)
-                if why is None and UNLOCK_AFTER_S>0 and now-float(k.get("locked_at") or now)>=UNLOCK_AFTER_S:
-                    why="locked %.0f min ago (time limit %gs)"%((now-float(k.get("locked_at") or now))/60.0,UNLOCK_AFTER_S)
+                if why is None and not hot and UNLOCK_AFTER_S>0 and now-float(k.get("locked_at") or now)>=UNLOCK_AFTER_S:
+                    why="locked %.0f min ago (the resource could not be read; time limit %gs)"%((now-float(k.get("locked_at") or now))/60.0,UNLOCK_AFTER_S)
                 if why:
-                    for f in ("locked_at","locked_free_vram_mb","locked_free_pending","locked_workers","idle_since"): k.pop(f,None)
-                    k["locked"]=False; changed=True
+                    clear_lock(k); changed=True
                     logs.append("GPU UNLOCK kind=%s: %s; num_workers %d may probe up again lane=gpu"%(kd,why,k["num_workers"]))
             if changed: save_wstate()
         for l in logs: rlog(l)
@@ -989,7 +1134,7 @@ def gpu_admit(name,src,lp,vram,goose,now=None):
                 k["trim_locked"]=True; k["trim_locked_at"]=now; k.pop("trim_idle_since",None)
                 extra="; back at the count trimmed for GPU saturation, so saturation trims at %d are off until the trim lock clears"%k["num_workers"]
             elif tf is not None and k["num_workers"]>int(tf): clear_trim(k)
-            if k.get("locked"): extra+="; VRAM ceiling %d"%int(k.get("locked_workers") or k["num_workers"])
+            if k.get("locked"): extra+="; ceiling %d (%s)"%(int(k.get("locked_workers") or k["num_workers"]),",".join(lock_needs_of(k)) or "free_vram")
             save_wstate()
             cat="probe"; msg="%s: PROBE num_workers %d -> %d (%s); probe window %gs%s"%(tag,n,k["num_workers"],why,PROBE_WINDOW_S,extra)
         ACTIVE["kind"]=kind
@@ -1005,7 +1150,17 @@ def overload(status,msg,now=None,kind=None,gone=None):
     Kills the newest running job of the kind when 2 or more run; at one job it only warns. Returns the job it kills, or None."""
     now=time.time() if now is None else now
     with CTRL:
-        if now<SIG.get("settle_until",0.0): return None
+        if now<SIG.get("settle_until",0.0):
+            run=gpu_running(); kind=kind or (run[0][1]["kind"] if run else None)
+            if kind is None: return None
+            k=kstate(kind)
+            if k.get("locked"):
+                before=list(k.get("lock_needs") or [])
+                snapshot_lock(k,lock_metric(status,msg))
+                if list(k.get("lock_needs") or [])!=before:
+                    save_wstate()
+                    rlog("GPU OVERLOAD %s kind=%s: also waiting on %s while settling; no further kill lane=gpu"%(status,kind,lock_metric(status,msg)))
+            return None
         run=gpu_running()
         kind=kind or (run[0][1]["kind"] if run else None)
         if kind is None: return None
@@ -1020,20 +1175,18 @@ def overload(status,msg,now=None,kind=None,gone=None):
         k["num_workers"]=max(1,min(old,left))
         k["probing"]=False; k["probe_until"]=0.0
         if not k.get("locked"):
-            smp=gpu_sample(); k["locked"]=True; k["locked_at"]=now; k.pop("idle_since",None)
-            k["locked_free_vram_mb"]=(float(smp["free"]) if smp else None)
-            if smp is None: k["locked_free_pending"]=True
-            else: k.pop("locked_free_pending",None)
+            k["locked"]=True; k["locked_at"]=now; k.pop("idle_since",None); k["lock_needs"]=[]
+            for f in ("locked_free_vram_mb","locked_free_pending","locked_ram_avail_mb","locked_ram_pending","locked_shared_mb","locked_shared_pending"): k.pop(f,None)
+        snapshot_lock(k,lock_metric(status,msg))
         k["locked_workers"]=k["num_workers"]
         clear_trim(k)
-        lk=k.get("locked_free_vram_mb")
         if victim or gone:
             CHANGED[kind]=now; SIG["settle_until"]=now+SETTLE_S; SIG["swap_since"]=None; SIG["shared_since"]=None
         save_wstate()
         new=k["num_workers"]
         warn=floor and now-FLOORLOG.get(kind,-1e18)>=FLOOR_WARN_S
         if warn: FLOORLOG[kind]=now
-    note="%s; num_workers %d -> %d; ceiling locked%s%s"%(msg,old,new,(" at %.0f MB free VRAM"%lk) if lk is not None else "", " (probe failed)" if was_probe else "")
+    note="%s; num_workers %d -> %d; ceiling locked%s%s"%(msg,old,new,lock_text(k)," (probe failed)" if was_probe else "")
     if victim:
         rlog("GPU OVERLOAD %s kind=%s: %s; killing the newest worker %s and requeueing it lane=gpu"%(status,kind,note,victim))
         job_log_line(victim,"RUNNER OVERLOAD (%s): %s; this job is the newest worker, so the runner kills it and requeues it"%(status,note))
@@ -1150,7 +1303,7 @@ def gpu_tick(now=None):
     now=time.time() if now is None else now
     with STATE: names=sorted(GJ.keys()); lanes=dict(RUN)
     if not names:
-        SIG.update(swap_since=None,shared_since=None,shared_mb=0.0,shared_per={},ol_new=None); probe_tick(now); unlock_tick(now); return None
+        SIG.update(swap_since=None,shared_since=None,shared_mb=0.0,shared_read=True,shared_per={},ol_new=None); probe_tick(now); unlock_tick(now); return None
     s=gpu_sample(); m=mem_status()
     if s:
         s=dict(s); s["t"]=now; GPU_SAMPLES.append(s)
@@ -1162,7 +1315,7 @@ def gpu_tick(now=None):
         else: SIG["swap_since"]=None
     sh=shared_gpu_by_pid() if SHARED_MB>0 else None
     if sh is None:
-        SIG["shared_mb"]=0.0; SIG["shared_per"]={}; SIG["shared_since"]=None
+        SIG["shared_mb"]=0.0; SIG["shared_per"]={}; SIG["shared_since"]=None; SIG["shared_read"]=False
         if SHARED_MB>0 and not SHARED_LOGGED[0]: SHARED_LOGGED[0]=True; rlog("shared GPU memory check skipped: counter unavailable")
     else:
         try: parents=process_parents()
@@ -1171,7 +1324,7 @@ def gpu_tick(now=None):
         for k in names:
             tree=job_tree(k,parents)
             per[k]=sum(v for p,v in sh.items() if p in tree)
-        tot=sum(per.values()); SIG["shared_mb"]=tot; SIG["shared_per"]=per
+        tot=sum(per.values()); SIG["shared_mb"]=tot; SIG["shared_per"]=per; SIG["shared_read"]=True
         if tot>SHARED_MB:
             if SIG["shared_since"] is None: SIG["shared_since"]=now
         else: SIG["shared_since"]=None
@@ -1194,23 +1347,25 @@ def gpu_tick(now=None):
                     msg="out-of-memory text in its output: '%s'"%t[max(0,mm.start()-80):mm.end()+80].replace("\r"," ").replace("\n"," | ").strip()[:240]
                     flag(k,lanes.get(k,"gpu"),"oom",msg); oom=oom or (k,msg)
         except Exception: pass
-    ev=None
+    evs=[]
     if SIG["swap_since"] is not None and now-SIG["swap_since"]>=SWAP_S:
-        ev=("swap","system RAM at %.0f%% for %gs+ (Windows is swapping)"%(SIG.get("ram_load") or 0,SWAP_S))
-    elif SIG["shared_since"] is not None and now-SIG["shared_since"]>=SHARED_S:
+        evs.append(("swap","system RAM at %.0f%% for %gs+ (Windows is swapping)"%(SIG.get("ram_load") or 0,SWAP_S)))
+    if SIG["shared_since"] is not None and now-SIG["shared_since"]>=SHARED_S:
         top=sorted(SIG["shared_per"].items(),key=lambda kv:-kv[1])
-        ev=("shared_spill","GPU jobs spilling to shared memory (DRAM+CPU): %.0f MB shared GPU memory for %gs+ (%s)"%(SIG["shared_mb"],SHARED_S,", ".join("%s %.0f MB"%kv for kv in top if kv[1]>0)))
-    elif SIG.get("ol_new"):
-        ev=("spill","Ollama spilled to CPU/RAM: %s"%"; ".join(SIG["ol_new"]))
+        evs.append(("shared_spill","GPU jobs spilling to shared memory (DRAM+CPU): %.0f MB shared GPU memory for %gs+ (%s)"%(SIG["shared_mb"],SHARED_S,", ".join("%s %.0f MB"%kv for kv in top if kv[1]>0))))
+    if SIG.get("ol_new"):
+        evs.append(("spill","Ollama spilled to CPU/RAM: %s"%"; ".join(SIG["ol_new"])))
         SIG["ol_base"]=set(SIG.get("ol_base") or ())|set(SIG["ol_new"]); SIG["ol_new"]=None   # counts once
-    elif oom:
-        ev=("oom","%s in %s"%(oom[1],oom[0]))
+    if oom:
+        evs.append(("oom","%s in %s"%(oom[1],oom[0])))
     victim=None
-    if ev:
-        if ev[0]!="oom":
-            for k in names: flag(k,lanes.get(k,"gpu"),ev[0],ev[1])
-        victim=overload(ev[0],ev[1],now)
-    if not ev: trim_tick(now)
+    if evs:
+        for status,msg in evs:
+            if status!="oom":
+                for k in names: flag(k,lanes.get(k,"gpu"),status,msg)
+        victim=overload(evs[0][0],evs[0][1],now)
+        for status,msg in evs[1:]: overload(status,msg,now)   # the settle window records each further resource and does not kill again
+    if not evs: trim_tick(now)
     probe_tick(now); unlock_tick(now)
     return victim
 def gpu_monitor():
@@ -1406,7 +1561,7 @@ def schedule():
         threading.Thread(target=run_job,args=(name,run,lane,to),daemon=False).start()
         WAITLOG.pop(name,None)
 threading.Thread(target=gpu_monitor,daemon=True).start()
-rlog("gpu lane %s: per-kind adaptive num_workers (start 1, ceiling %d, probe +1 when GPU use < %g%% over %gs and no overload, probe window %gs, fixed probe cooldown %gs; overload locks the ceiling until free VRAM rises %g MB, the kind is idle %gs, or %gs after the lock; overload = shared GPU memory > %g MB for %gs, RAM >= %g%% for %gs, a new Ollama spill on 11434, or CUDA OOM; kill newest and requeue, at most %d requeues per job); state %s (%d kinds)"%(VER,GPU_MAX_WORKERS,UTIL_FULL,UTIL_WINDOW_S,PROBE_WINDOW_S,PROBE_COOLDOWN_S,UNLOCK_JUMP_MB,UNLOCK_IDLE_S,UNLOCK_AFTER_S,SHARED_MB,SHARED_S,SWAP_LOAD,SWAP_S,REQUEUE_MAX,WSTATE,len(WS["kinds"])))
+rlog("gpu lane %s: per-kind adaptive num_workers (start 1, ceiling %d, probe +1 when GPU use < %g%% over %gs and no overload, probe window %gs, fixed probe cooldown %gs; overload locks the ceiling until the resource that tripped it eases: available RAM +%g MB, free VRAM +%g MB, or shared GPU memory at or under %g MB; also after %gs idle, or %gs when that resource cannot be read; overload = shared GPU memory > %g MB for %gs, RAM >= %g%% for %gs, a new Ollama spill on 11434, or CUDA OOM; kill newest and requeue, at most %d requeues per job); state %s (%d kinds)"%(VER,GPU_MAX_WORKERS,UTIL_FULL,UTIL_WINDOW_S,PROBE_WINDOW_S,PROBE_COOLDOWN_S,UNLOCK_RAM_JUMP_MB,UNLOCK_JUMP_MB,UNLOCK_SHARED_MB,UNLOCK_IDLE_S,UNLOCK_AFTER_S,SHARED_MB,SHARED_S,SWAP_LOAD,SWAP_S,REQUEUE_MAX,WSTATE,len(WS["kinds"])))
 last_hb=0
 while True:
     try:
