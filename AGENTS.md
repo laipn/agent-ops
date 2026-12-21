@@ -313,7 +313,10 @@ The runner works best for repeatable, batchable background work split into many 
 
 ## Human-facing messages
 
-- Lead every user-visible reply with one of these labels on its own first line (or as the first words). Every prefix is the label, then a colon, then the task name as a markdown link to the worker chat for that task, then a colon, and the sentence follows. Form: `Prefix: [Task](https://cursor.com/agents/<id>):`
+- Lead every user-visible reply with one of these labels. Each prefix starts on its own line. Keep the form `Prefix: [Task](https://cursor.com/agents/<id>):`.
+  - Every prefix is the label, then a colon, then the task name as a markdown link to the worker chat for that task, then a colon.
+  - The sentence follows on that same line or the next line.
+  - A new prefix always starts a new line.
   - Example: `STATUS: [Broken PPV diagram](https://cursor.com/agents/<id>): The diagram still fails on GitHub.`
   - `STATUS: [Task](https://cursor.com/agents/<id>):` — a finished fact that is not the finish itself.
   - `PLAN: [Task](https://cursor.com/agents/<id>):` — what is intended or started but not yet confirmed. If a sentence describes work still running, use `PLAN`.
