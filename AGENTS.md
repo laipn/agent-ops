@@ -64,7 +64,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics-card workers and model jobs
 
-The runner (`runner/job_runner.py`, v6.0.4) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
+The runner (`runner/job_runner.py`, v6.0.5) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
 
 This pattern is additive increase, multiplicative decrease (AIMD), as in network congestion control. Here the decrease goes straight to the count of jobs still running, instead of halving.
 
@@ -98,7 +98,8 @@ The file `gpu_workers.json` beside the runner holds these fields for each kind:
 - `last_probe_at`: when the kind last probed. The next probe waits for a fixed 30s cooldown (`RUNNER_PROBE_COOLDOWN_S`).
 - `probing` and `probe_until`: whether a probe window is open, and when it closes. A runner restart closes an open window.
 - `locked`: whether the kind's ceiling is locked. A locked kind never probes.
-- `locked_at` and `locked_free_vram_mb`: when the ceiling was locked, and the free graphics memory in megabytes (MB) at that moment. These fields exist only while the kind is locked.
+- `locked_at`, `locked_reason` and `locked_free_vram_mb`: when the ceiling was locked, which overload signal locked it, and the free graphics memory in megabytes (MB) at that moment. These fields exist only while the kind is locked.
+- `shared_ok_since`: when a shared-memory lock first saw the running vision jobs at or under 512 MB of shared graphics memory. This field exists only while that 16s window is open.
 
 The file also counts, under `requeues`, how often the runner requeued each job. To reset a kind, delete its entry while the runner is stopped. Since v6.0.0, the runner no longer reads `gpu_kind_stats.json`. Since v6.0.1, it drops the v6.0.0 backoff fields from `gpu_workers.json` and keeps each kind's `num_workers`.
 
@@ -157,12 +158,14 @@ Since v6.0.2, the runner lowers a kind's `num_workers` by 1, without killing any
 Since v6.0.1, an overload locks the ceiling instead of starting a backoff timer.
 
 - A locked kind keeps running up to its `num_workers` jobs, but it never probes `num_workers` + 1. Waiting longer never unlocks it on its own, short of the time limit below.
-- The runner unlocks a locked kind when any of these happens:
-  - Live free graphics memory, read with `nvidia-smi`, is at least 2048 MB (2 GB) above `locked_free_vram_mb` (`RUNNER_UNLOCK_FREE_VRAM_JUMP_MB`). A game, Goose or another program has then freed graphics memory.
+- The runner records `locked_reason` as the overload signal that locked the ceiling.
+- A shared-memory lock (`locked_reason` `shared_spill`) unlocks when the running vision jobs and the processes they started stay at or under 512 MB of shared graphics memory (`RUNNER_SHARED_SPILL_MB`) for 16s (`RUNNER_SHARED_SPILL_S`). That is the same reading that locked the ceiling: the card is no longer borrowing that much system memory for those jobs. If no vision job is running, the sum is zero, so the lock can clear 16s after the last vision job ends. Whole-card free graphics memory does not unlock a shared-memory lock, because a rise in free card memory does not show that those jobs have stopped spilling.
+- Any other lock, including an Ollama-model spill lock, still unlocks when live free graphics memory, read with `nvidia-smi`, is at least 2048 MB (2 GB) above `locked_free_vram_mb` (`RUNNER_UNLOCK_FREE_VRAM_JUMP_MB`). A game, Goose or another program has then freed graphics memory. Killing workers does not move a loaded Ollama model back onto the card, so that lock still waits for the card itself to free memory.
+- Every lock also unlocks when either of these happens:
   - The kind has had no running or queued jobs for 30m (1800s) (`RUNNER_UNLOCK_IDLE_S`). A ceiling from an earlier session then does not stick.
   - 1h (3600s) has passed since `locked_at` (`RUNNER_UNLOCK_AFTER_S`), even while a batch keeps running. A one-off spike then cannot pin a long batch.
-- Unlocking clears `locked`, `locked_at` and `locked_free_vram_mb`, and the kind probes again from its current `num_workers`. The runner logs each unlock as `GPU UNLOCK`.
-- When free graphics memory cannot be read at lock time, the lock records none, and only the idle rule or the time limit unlocks it.
+- Unlocking clears `locked`, `locked_at`, `locked_reason`, `locked_free_vram_mb` and `shared_ok_since`, and the kind probes again from its current `num_workers`. The runner logs each unlock as `GPU UNLOCK`.
+- When free graphics memory cannot be read at lock time, a lock that uses the free-VRAM jump records none, and only the idle rule or the time limit unlocks it. A shared-memory lock does not use that jump.
 - The runner checks for unlocks every 10s (`RUNNER_UNLOCK_CHECK_S`), also while no gpu-lane job runs.
 - With one job of the kind running, the runner never kills. It writes `GPU OVERLOAD AT FLOOR` to `runner.log` and the job log, and it sends an `overload_floor` notification at most once every 600s per kind (`RUNNER_FLOOR_WARN_S`). The job runs to its end. Typical causes are an Ollama model that alone is too large for the card, for example from its `num_ctx` or `OLLAMA_NUM_PARALLEL` setting, and one job that alone fills system memory.
 - Each running job that saw a signal reports it in its completion notification.
@@ -182,7 +185,7 @@ flowchart TD
   C -- no --> F[Warn at the floor and kill nothing]
   X --> L[Lock the ceiling at the new num_workers]
   F --> L
-  L --> U{Free graphics memory up 2 GB, kind idle 30 min, or 1 hour since the lock?}
+  L --> U{Shared-memory lock and vision jobs at or under 512 MB shared memory for 16s, or another lock and free graphics memory up 2 GB, or kind idle 30 min, or 1 hour since the lock?}
   U -- yes --> E[Unlock and probe again from the current num_workers]
   U -- no --> L
 ```
