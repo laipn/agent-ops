@@ -1,4 +1,4 @@
-"""Tests for runner v6.0.4: the per-kind adaptive num_workers loop of the gpu lane.
+"""Tests for runner v6.0.5: the per-kind adaptive num_workers loop of the gpu lane.
 
   python -m pytest runner/tests            # or: python runner/tests/test_gpu_v600.py
 
@@ -62,7 +62,7 @@ def teardown_module(module=None):
 # ---- defaults and the start ----
 def test_version_and_defaults():
     m = load()
-    assert m.VER == "v6.0.4"
+    assert m.VER == "v6.0.5"
     assert m.LANE_LIMITS["resolve"] == 1
     assert m.LANE_LIMITS["cpu"] == (os.cpu_count() or 1)
     assert (m.SAT_UTIL, m.SAT_WINDOW_S) == (95.0, 60.0)
@@ -196,8 +196,8 @@ def clear_inbox(m):
     d = os.path.join(m.home, "jobs", "inbox")
     for f in os.listdir(d): os.remove(os.path.join(d, f))
 
-def lock_by_failed_probe(m, t, free=3000.0):
-    """Probe 1 -> 2 at time t, then a spill during the window: back to 1 and locked."""
+def lock_by_failed_probe(m, t, free=3000.0, status="spill"):
+    """Probe 1 -> 2 at time t, then an overload during the window: back to 1 and locked."""
     k = m.kstate(KIND)
     m.SIG["settle_until"] = 0.0
     with m.STATE: m.GJ.clear(); m.RUN.clear(); m.KILLREQ.clear()
@@ -208,7 +208,7 @@ def lock_by_failed_probe(m, t, free=3000.0):
     ok, cat, msg, _ = admit(m, "p.py", t)
     assert ok and cat == "probe", msg
     running(m, "p.py", t0=t)
-    assert m.overload("shared_spill", "spill", t + 10) == "p.py"
+    assert m.overload(status, "spill", t + 10) == "p.py"
     with m.STATE: m.GJ.pop("p.py", None); m.KILLREQ.clear()
     return k
 
@@ -304,6 +304,109 @@ def test_unlock_1h_after_lock_even_while_batch_runs():
     idle_gpu(m, now + 3700)
     ok, cat, msg, _ = admit(m, "q.py", now + 3700)
     assert ok and cat == "probe", msg
+
+VKIND = "vision:fa:worker"
+
+def fake_shared(m, pid_mb):
+    path = os.path.join(m.home, "shared.json")
+    with open(path, "w", encoding="utf-8") as f: json.dump(pid_mb, f)
+    os.environ["RUNNER_FAKE_SHARED_FILE"] = path
+
+def lock_shared(m, now, free=3000.0):
+    k = m.kstate(VKIND); k["num_workers"] = 2
+    running(m, "v1.py", kind=VKIND, t0=now - 100)
+    running(m, "v2.py", kind=VKIND, t0=now - 90)
+    with m.STATE: m.RPID["v1.py"] = 101; m.RPID["v2.py"] = 102
+    free_vram(m, free)
+    assert m.overload("shared_spill", "spill", now) == "v2.py"
+    with m.STATE: m.GJ.pop("v2.py", None); m.RUN.pop("v2.py", None); m.RPID.pop("v2.py", None); m.KILLREQ.clear()
+    return k
+
+def test_shared_spill_records_locked_reason():
+    m = load(); now = time.time()
+    k = lock_shared(m, now)
+    assert k["locked"] is True and k["locked_reason"] == "shared_spill"
+
+def test_shared_lock_does_not_unlock_on_free_vram_jump():
+    m = load(); now = time.time()
+    k = lock_shared(m, now, free=3000.0)
+    fake_shared(m, {"101": 800.0})
+    free_vram(m, 3000.0 + 4096.0)
+    m.unlock_tick(now + 60, force=True)
+    assert k["locked"] is True
+    ok, _, msg, _ = admit(m, "q.py", now + 60, text="# runner-lane: gpu\n# runner-kind: vision:fa\n# runner-role: worker\n# runner-readonly: yes\n")
+    assert not ok and "shared-memory lock" in msg, msg
+
+def test_shared_lock_unlocks_when_vision_jobs_stay_at_or_under_512_for_16s():
+    m = load(); now = time.time()
+    k = lock_shared(m, now, free=3000.0)
+    fake_shared(m, {"101": 400.0})
+    free_vram(m, 3000.0)
+    m.unlock_tick(now + 1, force=True)
+    assert k["locked"] is True and abs(k["shared_ok_since"] - (now + 1)) < 1e-6
+    m.unlock_tick(now + 1 + 15, force=True)
+    assert k["locked"] is True
+    m.unlock_tick(now + 1 + 16, force=True)
+    assert k["locked"] is False and "locked_reason" not in k and "shared_ok_since" not in k
+    assert "shared GPU memory" in rlog_text(m)
+
+def test_shared_lock_clock_resets_when_shared_memory_rises_again():
+    m = load(); now = time.time()
+    k = lock_shared(m, now)
+    fake_shared(m, {"101": 400.0})
+    m.unlock_tick(now + 1, force=True)
+    fake_shared(m, {"101": 800.0})
+    m.unlock_tick(now + 10, force=True)
+    assert k["locked"] is True and "shared_ok_since" not in k
+    fake_shared(m, {"101": 400.0})
+    m.unlock_tick(now + 11, force=True)
+    m.unlock_tick(now + 11 + 16, force=True)
+    assert k["locked"] is False
+
+def test_shared_lock_treats_no_vision_job_as_zero():
+    m = load(); now = time.time()
+    k = lock_shared(m, now, free=3000.0)
+    with m.STATE: m.GJ.clear(); m.RUN.clear(); m.RPID.clear()
+    free_vram(m, 3000.0)
+    m.unlock_tick(now + 1, force=True)
+    assert k["locked"] is True
+    m.unlock_tick(now + 1 + 16, force=True)
+    assert k["locked"] is False
+    assert "0 MB shared GPU memory" in rlog_text(m)
+
+def test_shared_lock_keeps_30min_idle_and_1h_unlocks():
+    m = load(); now = time.time()
+    k = lock_shared(m, now)
+    with m.STATE: m.GJ.clear(); m.RUN.clear(); m.RPID.clear()
+    running(m, "other.py", kind="vision:p1:worker", t0=now)
+    with m.STATE: m.RPID["other.py"] = 201
+    fake_shared(m, {"201": 800.0})          # another vision kind still spills, so the 16s rule stays shut
+    clear_inbox(m)
+    m.unlock_tick(now + 20, force=True)
+    assert k["locked"] is True and abs(k["idle_since"] - (now + 20)) < 1e-6
+    m.unlock_tick(now + 20 + 1790, force=True)
+    assert k["locked"] is True
+    m.unlock_tick(now + 20 + 1801, force=True)
+    assert k["locked"] is False
+    assert "idle" in rlog_text(m)
+    m = load(); now = time.time()
+    k = lock_shared(m, now, free=3000.0)
+    fake_shared(m, {"101": 800.0})
+    free_vram(m, 3000.0)
+    m.unlock_tick(now + 3590, force=True)
+    assert k["locked"] is True
+    m.unlock_tick(now + 3601, force=True)
+    assert k["locked"] is False
+    assert "time limit" in rlog_text(m)
+
+def test_ollama_spill_lock_still_unlocks_on_free_vram_jump():
+    m = load(); now = time.time()
+    k = lock_by_failed_probe(m, now, free=3000.0, status="spill")
+    assert k["locked_reason"] == "spill"
+    free_vram(m, 3000.0 + 2048.0)
+    m.unlock_tick(now + 80, force=True)
+    assert k["locked"] is False
+    assert "free VRAM rose" in rlog_text(m)
 
 def test_lock_survives_restart_and_v600_backoff_fields_are_dropped():
     m = load(); now = time.time()
@@ -596,6 +699,16 @@ def test_sticky_kind_does_not_deadlock_on_a_chain():
 
 # ---- end to end ----
 def run_runner(home, jobs, until, timeout=90, extra=None):
+    if os.name == "nt":
+        dest = os.path.join(home, ".venv")
+        src_scripts = os.path.dirname(sys.executable)
+        src = os.path.dirname(src_scripts)
+        if (not os.path.exists(os.path.join(dest, "Scripts", "python.exe"))
+                and os.path.basename(src_scripts).lower() == "scripts"
+                and os.path.exists(os.path.join(src_scripts, "python.exe"))):
+            try: os.symlink(src, dest, target_is_directory=True)
+            except OSError:
+                subprocess.check_call(["cmd", "/c", "mklink", "/J", dest, src], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     inbox = os.path.join(home, "jobs", "inbox"); os.makedirs(inbox, exist_ok=True)
     for i, (n, body) in enumerate(jobs):
         p = os.path.join(inbox, n)
@@ -624,7 +737,7 @@ def test_e2e_one_kind_at_a_time_and_state_file():
     lines = txt.splitlines()
     starts = [re.search(r" start (\S+) \(timeout", l).group(1) for l in lines if re.search(r" start \S+ \(timeout", l)]
     assert starts == ["d1.py", "d2.py", "x1.py"], starts
-    assert "gpu kind other:dry is active" in txt and "gpu lane v6.0.4" in txt
+    assert "gpu kind other:dry is active" in txt and "gpu lane v6.0.5" in txt
     st = json.load(open(os.path.join(home, "gpu_workers.json")))
     assert st["kinds"]["other:dry"]["num_workers"] == 1 and st["kinds"]["other:alt"]["num_workers"] == 1
 
