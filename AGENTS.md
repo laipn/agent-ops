@@ -308,6 +308,7 @@ The runner works best for repeatable, batchable background work split into many 
 - The same user-visible reply that says a session was created must include its clickable chat URL (for example `https://cursor.com/agents/<id>`). Creating the session without that link in that reply is a miss; pasting the link later is only a stopgap, not the fix.
 - Brief the new session in the kickoff so it can start without them.
 - When you start a helper, Task sub-agent, or Project worker, start it so it also uses agent-ops. A Project worker must clone a repository whose AGENTS.md and .cursor/ install those rules. A Task helper starts with a clean context, so put the agent-ops rules it needs in the brief, including this rule. Policy.
+- Before starting a worker, follow [Hook install](#hook-install). Policy.
 - Act as soon as the split is clear. Do not wait for the human to ask.
 - Concrete fork trigger: when a design or decision is settled and the next work is a long autonomous land (BUILD/FF, a serial queue, a rebuild) while this tab still has other Q&A or steering, create that session now. Do not keep the land in the same tab until the human asks to fork.
 - When the human requests a new task while this session still has work in progress, start a new session to finish that current work, and take the new task in this session. Do this in particular when the new task would mean suspending the current work. The new session is a Project child / worker with its own chat URL, briefed so it can finish without them.
@@ -321,6 +322,12 @@ The runner works best for repeatable, batchable background work split into many 
 - Do not ask them to close the main ongoing coordinator thread.
 - Do not nag; one clear notice when the purpose completes is enough.
 - Policy.
+
+## Hook install
+
+- Before starting a worker, read the hook config. Confirm every hook script path in that config exists. Policy.
+- When a hook script path is missing, copy the scripts from the repository's `.cursor/hooks/` into that path. Confirm the path exists after the copy. Policy.
+- Stop a leftover worker by its real process id. Never paste a placeholder. Policy.
 
 ## Keep working
 
