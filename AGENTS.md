@@ -321,6 +321,13 @@ The runner works best for repeatable, batchable background work split into many 
 - Do not nag; one clear notice when the purpose completes is enough.
 - Policy.
 
+## Keep working
+
+- Keep working. Only block if you are waiting on user-input.
+- When a worker goes idle while its task is unfinished, the coordinator checks that worker and sends it the next step.
+- An idle worker with unfinished work is not a reason to stop, unless the work is waiting on user input.
+- Policy.
+
 ## Implied fixes
 
 - When Lai implies a fix, do the fix. Say in that reply that you are doing it. When the fix is done, say how it was fixed. Do not stop at a recommendation. Policy.
