@@ -1,7 +1,11 @@
 {
   "version": 1,
   "hooks": {
+    "sessionStart": [
+      { "command": "python3 .cursor/hooks/install_agent_ops_hooks.py --hook", "timeout": 90 }
+    ],
     "beforeSubmitPrompt": [
+      { "command": "python3 .cursor/hooks/install_agent_ops_hooks.py --hook", "timeout": 90 },
       { "command": "python3 .cursor/hooks/fire_prefix.py", "timeout": 10 },
       { "command": "python3 .cursor/hooks/fire_question.py", "timeout": 10 },
       { "command": "python3 .cursor/hooks/fire_next_step.py", "timeout": 10 },

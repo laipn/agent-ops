@@ -324,8 +324,10 @@ The runner works best for repeatable, batchable background work split into many 
 
 ## Hook install
 
-- Before starting a worker, read the hook config. Confirm every hook script path in that config exists. Policy.
-- When a hook script path is missing, copy the scripts from the repository's `.cursor/hooks/` into that path. Confirm the path exists after the copy. Policy.
+- Loading this repository installs its Cursor hooks. `.cursor/hooks/install_agent_ops_hooks.py` copies the hook set from [laipn/agent-trigger](https://github.com/laipn/agent-trigger) into the Cursor hook folder the running project actually uses. That folder is the project `.cursor/` when the project has its own `hooks.json`, and `~/.cursor/` when Cursor is running from the user hook folder. Policy; the `sessionStart` and `beforeSubmitPrompt` hooks run the installer.
+- The install is complete only when that folder has `hooks.json`, every referenced script, `fire_question.py`, `question_stop.py`, `ensure_question_tick.py`, the tick loop, the question recorders, and the current open-question rule. Do not leave a partial install. If a required source file is missing, the installer writes nothing. Policy.
+- User-level hooks live in `~/.cursor/hooks.json` and run from `~/.cursor/`, so their commands use `./hooks/`. Project hooks live in `<project>/.cursor/hooks.json` and run from the project root. Do not treat a bare `~/hooks` folder as the live Cursor hook folder. Policy.
+- Before starting a worker, read the hook config. Confirm every hook script path in that config exists. If the live folder is partial, run `python .cursor/hooks/install_agent_ops_hooks.py` and confirm the required files exist after the copy. Policy.
 - Stop a leftover worker by its real process id. Never paste a placeholder. Policy.
 
 ## Keep working
@@ -337,8 +339,8 @@ The runner works best for repeatable, batchable background work split into many 
 - This repository installs that next-step trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger): the hooks, recorders and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-coordinator-next-step), under `.cursor/`.
 - The installed check runs when a turn ends. It reports a miss when a worker reported unfinished work and the coordinator stopped without sending that worker the next step.
 - The check does not send the next step. The stop hook reports the miss.
-- Make each user question, or a chain of questions on the same point, a tracked task. Keep the tracked task as the record of each question. Do not keep a separate internal question list.
-- On every turn, and at least every 5 minutes, mark each recorded question as being answered, answered, or unanswered. A STATUS line that only says the check is underway does not count as answered. If it is unanswered, fork a worker whose job is that answer.
+- Do not create a new task for every question. Group questions on the same point into one tracked task. A follow-up on that same point updates that task. A new task is only for a new point. The tracked task stays the record of that point. Do not keep a separate internal question list.
+- On every turn, and at least every 5 minutes, mark each recorded question as being answered, answered, or unanswered. A STATUS line that only says the check is underway does not count as answered. An unanswered question needs a worker whose job is that answer.
 - When a question looks answered, keep its task open for an hour. Move it to Done only if the task still has no follow-up.
 - If Loom asks about an old question, un-Done that same task.
 - Dump the open questions every hour unless the same questions were already dumped. Do not block the turn waiting for that answer.

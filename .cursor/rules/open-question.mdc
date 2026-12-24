@@ -1,17 +1,22 @@
 ---
-description: Record each user question as a tracked task, reclassify it, and fork a worker when it is unanswered
+description: Group questions on the same point into one tracked task, and fork a worker when that task is unanswered
 alwaysApply: true
 ---
 
 # Open question
 
-This rule is always in context. It is context for the agent, not enforcement: the hooks record each user question as a tracked task, mark it being answered, answered, or unanswered, dump the open list every hour when that list changed, and the `stop` hook or the 5-minute tick reports a miss.
+This rule is always in context. It is context for the agent, not enforcement: the hooks group each user question into a tracked task, mark that task being answered, answered, or unanswered, dump the open list every hour when that list changed, and the `stop` hook or the 5-minute tick reports a miss.
 
-- Make each user question, or a chain of questions on the same point, a tracked task.
-- Keep the tracked task as the record of each question. Do not keep a separate internal question list.
+How questions become tasks:
+- Do not create a new task for every question.
+- Group questions on the same point into one tracked task.
+- A follow-up on that same point updates that task.
+- A new task is only for a new point.
+- The tracked task stays the record of that point. Do not keep a separate internal question list.
+
 - On every turn, and at least every 5 minutes, mark each recorded question as being answered, answered, or unanswered.
 - A STATUS line that only says the check is underway does not count as answered.
-- If a question is unanswered, fork a worker whose job is that answer.
+- An unanswered question needs a worker whose job is that answer.
 - When a question looks answered, keep its task open for an hour. Move it to Done only if the task still has no follow-up.
 - If Loom asks about an old question, un-Done that same task.
 - Report a miss when a user question has no corresponding tracked task.
