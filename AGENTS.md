@@ -330,10 +330,11 @@ The runner works best for repeatable, batchable background work split into many 
 - Future Cursor setups install that next-step trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger). Copy the hooks, recorders and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-coordinator-next-step).
 - The installed check runs when a turn ends. It reports a miss when a worker reported unfinished work and the coordinator stopped without sending that worker the next step.
 - The check does not send the next step. Until that install, the next step stays policy. After the install, the stop hook reports the miss.
-- Before the coordinator ends a turn, each question Loom asked must be answered, or a worker must already be assigned to answer it. Do not block the turn waiting for that answer.
-- Future Cursor setups install that open-question trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger). Copy the hooks, recorders and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-open-question).
-- The installed check runs when a turn ends. It reports a miss when a Loom question was neither answered nor assigned to a worker.
-- The check does not answer the question, start a worker, or wait. Until that install, the open-question rule stays policy. After the install, the stop hook reports the miss.
+- Record each user question. On every turn, and at least every 5 minutes, mark it as being answered, answered, or unanswered. Remove it once a reply actually answers it. A STATUS line that only says the check is underway does not count as answered. If it is unanswered, fork a worker whose job is that answer.
+- Dump the list of open questions every hour, as long as there was no previous dump with identical questions. Do not block the turn waiting for that answer.
+- Future Cursor setups install that open-question trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger). Copy the hooks, recorders, tick script and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-open-question).
+- The installed check runs on every turn and at least every 5 minutes. It reports a miss when a recorded question is unanswered. Every hour it dumps the list of open questions, as long as there was no previous dump with identical questions.
+- The check does not answer the question, start a worker, or wait. Until that install, the open-question rule stays policy. After the install, the stop hook and the 5-minute tick report the miss.
 - Policy.
 
 ## Implied fixes
