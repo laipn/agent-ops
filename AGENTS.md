@@ -325,7 +325,11 @@ The runner works best for repeatable, batchable background work split into many 
 
 - Keep working. Only block if you are waiting on user-input.
 - When a worker goes idle while its task is unfinished, the coordinator checks that worker and sends it the next step.
+- When a worker reports and its task is still unfinished, the coordinator sends that worker the next step before the coordinator ends its turn. A worker notice is not enough.
 - An idle worker with unfinished work is not a reason to stop, unless the work is waiting on user input.
+- Future Cursor setups install that next-step trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger). Copy the hooks, recorders and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-coordinator-next-step).
+- The installed check runs when a turn ends. It reports a miss when a worker reported unfinished work and the coordinator stopped without sending that worker the next step.
+- The check does not send the next step. Until that install, the next step stays policy. After the install, the stop hook reports the miss.
 - Policy.
 
 ## Implied fixes
