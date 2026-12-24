@@ -330,6 +330,10 @@ The runner works best for repeatable, batchable background work split into many 
 - Future Cursor setups install that next-step trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger). Copy the hooks, recorders and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-coordinator-next-step).
 - The installed check runs when a turn ends. It reports a miss when a worker reported unfinished work and the coordinator stopped without sending that worker the next step.
 - The check does not send the next step. Until that install, the next step stays policy. After the install, the stop hook reports the miss.
+- Before the coordinator ends a turn, each question Loom asked must be answered, or a worker must already be assigned to answer it. Do not block the turn waiting for that answer.
+- Future Cursor setups install that open-question trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger). Copy the hooks, recorders and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-open-question).
+- The installed check runs when a turn ends. It reports a miss when a Loom question was neither answered nor assigned to a worker.
+- The check does not answer the question, start a worker, or wait. Until that install, the open-question rule stays policy. After the install, the stop hook reports the miss.
 - Policy.
 
 ## Implied fixes
