@@ -332,11 +332,11 @@ The runner works best for repeatable, batchable background work split into many 
 - The check does not send the next step. Until that install, the next step stays policy. After the install, the stop hook reports the miss.
 - Make each user question, or a chain of questions on the same point, a tracked task. Keep the tracked task as the record of each question. Do not keep a separate internal question list.
 - On every turn, and at least every 5 minutes, mark each recorded question as being answered, answered, or unanswered. A STATUS line that only says the check is underway does not count as answered. If it is unanswered, fork a worker whose job is that answer.
-- When a question looks answered, keep its task open for an hour. If there is no follow-up, move it to Done.
+- When a question looks answered, keep its task open for an hour. Move it to Done only if the task still has no follow-up.
 - If Loom asks about an old question, un-Done that same task.
 - Dump the open questions every hour unless the same questions were already dumped. Do not block the turn waiting for that answer.
 - Future Cursor setups install that open-question trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger). Copy the hooks, recorders, tick script and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-open-question).
-- The installed check runs on every turn and at least every 5 minutes. It reports a miss when a recorded question is unanswered. When a question looks answered, it keeps that task open for an hour. If there is no follow-up, it moves the task to Done. If Loom asks about an old question, it un-Dones that same task. Every hour it dumps the open questions unless the same questions were already dumped.
+- The installed check runs on every turn and at least every 5 minutes. It reports a miss when a recorded question is unanswered, and when a user question has no corresponding tracked task. When a question looks answered, it keeps that task open for an hour. It moves the task to Done only if the task still has no follow-up. If Loom asks about an old question, it un-Dones that same task. Every hour it dumps the open questions unless the same questions were already dumped.
 - The check does not answer the question, start a worker, or wait. Until that install, the open-question rule stays policy. After the install, the stop hook and the 5-minute tick report the miss.
 - Policy.
 
