@@ -17,8 +17,12 @@ How questions become tasks:
 - On every turn, and at least every 5 minutes, mark each recorded question as being answered, answered, or unanswered.
 - A STATUS line that only says the check is underway does not count as answered.
 - An unanswered question needs a worker whose job is that answer.
-- When a question looks answered, keep its task open for an hour. Move it to Done only if the task still has no follow-up.
-- If Loom asks about an old question, un-Done that same task.
+
+How question tasks move in and out of Done:
+- When a question looks answered, keep its task open for an hour.
+- Move it to Done only if it still has no follow-up.
+- If Lai asks about an old question, take that same task out of Done.
+- If Loom asks about an old question, take that same task out of Done.
 - Report a miss when a user question has no corresponding tracked task.
 - Dump the open questions every hour unless the same questions were already dumped.
 - Do not block the turn waiting for that answer.

@@ -343,6 +343,9 @@ def verify_install(cursor_dir, required_scripts, required_rules):
             "The tracked task stays the record of that point.",
             "A STATUS line that only says the check is underway does not count as answered.",
             "An unanswered question needs a worker whose job is that answer.",
+            "When a question looks answered, keep its task open for an hour.",
+            "Move it to Done only if it still has no follow-up.",
+            "If Lai asks about an old question, take that same task out of Done.",
         )
         for line in needed:
             if line not in text:
@@ -449,6 +452,9 @@ def _rule_has_grouping(path):
         and "Group questions on the same point into one tracked task." in text
         and "A follow-up on that same point updates that task." in text
         and "A new task is only for a new point." in text
+        and "When a question looks answered, keep its task open for an hour." in text
+        and "Move it to Done only if it still has no follow-up." in text
+        and "If Lai asks about an old question, take that same task out of Done." in text
     )
 
 

@@ -118,6 +118,9 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("Group questions on the same point into one tracked task.", rule)
         self.assertIn("A follow-up on that same point updates that task.", rule)
         self.assertIn("A new task is only for a new point.", rule)
+        self.assertIn("When a question looks answered, keep its task open for an hour.", rule)
+        self.assertIn("Move it to Done only if it still has no follow-up.", rule)
+        self.assertIn("If Lai asks about an old question, take that same task out of Done.", rule)
         self.assertNotIn("answer each Loom question or assign a worker", rule)
 
     def test_missing_source_script_does_not_write_partial(self):
