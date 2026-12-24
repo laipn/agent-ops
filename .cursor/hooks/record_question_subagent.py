@@ -1,6 +1,6 @@
 """subagentStop recorder: reclassify a question when its forked worker finishes.
 
-If the worker report answers the question, keep its task open for an hour.
+If the worker report answers the question, move its task to Done right away.
 If the worker finished without that answer, mark the question unanswered.
 This hook does not start a worker and does not wait.
 """
@@ -45,6 +45,7 @@ def main():
             qs.mark_reply(state, report, now)
         if worker_id:
             qs.mark_worker_finished(state, worker_id, None, now)
+        qs.reclassify(state, now)
         qs.note_open_questions(state, now)
         if qs.open_questions(state):
             state["pending_miss"] = True

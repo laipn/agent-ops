@@ -3,7 +3,7 @@
 Cursor has no timer hook. Run this script at least every 5 minutes, and at
 least every hour for the open-question dump. It reclassifies each tracked
 question task, reports unanswered questions, moves an answered task to Done
-after an hour with no follow-up, and dumps the open questions every hour
+right away, and dumps the open questions every hour
 when that list is not identical to the previous dump. This check does not
 answer a question, start a worker, or wait.
 

@@ -19,8 +19,9 @@ How questions become tasks:
 - An unanswered question needs a worker whose job is that answer.
 
 How question tasks move in and out of Done:
-- When a question looks answered, keep its task open for an hour.
-- Move it to Done only if it still has no follow-up.
+- When a question is answered, move its task to Done right away.
+- If a follow-up question is asked about that same point, take that same task out of Done.
+- Keep grouping a question chain into one task.
 - If Lai asks about an old question, take that same task out of Done.
 - If Loom asks about an old question, take that same task out of Done.
 - Report a miss when a user question has no corresponding tracked task.

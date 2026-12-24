@@ -343,8 +343,9 @@ def verify_install(cursor_dir, required_scripts, required_rules):
             "The tracked task stays the record of that point.",
             "A STATUS line that only says the check is underway does not count as answered.",
             "An unanswered question needs a worker whose job is that answer.",
-            "When a question looks answered, keep its task open for an hour.",
-            "Move it to Done only if it still has no follow-up.",
+            "When a question is answered, move its task to Done right away.",
+            "If a follow-up question is asked about that same point, take that same task out of Done.",
+            "Keep grouping a question chain into one task.",
             "If Lai asks about an old question, take that same task out of Done.",
         )
         for line in needed:
@@ -385,6 +386,12 @@ def install_into(cursor_dir, source, overlay_rule_path):
             _copy_file(os.path.join(source["rules_dir"], name), os.path.join(stage_rules, name))
         if overlay_rule_path and os.path.isfile(overlay_rule_path):
             _copy_file(overlay_rule_path, os.path.join(stage_rules, "open-question.mdc"))
+        overlay_hooks = overlay_hooks_dir()
+        if overlay_hooks:
+            for name in _list_py(overlay_hooks):
+                _copy_file(os.path.join(overlay_hooks, name), os.path.join(stage_hooks, name))
+                if name not in scripts:
+                    scripts.append(name)
         existing = _load_json(config_path)
         merged = merge_hooks_config(existing, source["config"], cursor_dir)
         stage_config = os.path.join(stage, "hooks.json")
@@ -452,10 +459,30 @@ def _rule_has_grouping(path):
         and "Group questions on the same point into one tracked task." in text
         and "A follow-up on that same point updates that task." in text
         and "A new task is only for a new point." in text
-        and "When a question looks answered, keep its task open for an hour." in text
-        and "Move it to Done only if it still has no follow-up." in text
+        and "When a question is answered, move its task to Done right away." in text
+        and "If a follow-up question is asked about that same point, take that same task out of Done." in text
+        and "Keep grouping a question chain into one task." in text
         and "If Lai asks about an old question, take that same task out of Done." in text
     )
+
+
+def overlay_hooks_dir():
+    candidates = []
+    env = os.environ.get("AGENT_OPS_DIR")
+    if env:
+        candidates.append(os.path.join(env, ".cursor", "hooks"))
+    candidates.extend(
+        [
+            os.path.join(REPO_ROOT, ".cursor", "hooks"),
+            os.path.join(os.path.dirname(REPO_ROOT), "agent-ops", ".cursor", "hooks"),
+            os.path.join(os.path.expanduser("~"), "agent-ops", ".cursor", "hooks"),
+            HERE,
+        ]
+    )
+    for path in candidates:
+        if path and os.path.isfile(os.path.join(path, "question_state.py")):
+            return path
+    return ""
 
 
 def overlay_rule_path():
