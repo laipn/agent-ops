@@ -334,7 +334,10 @@ The runner works best for repeatable, batchable background work split into many 
 
 ## Human-facing messages
 
-- Lead every user-visible reply with one of these labels. Each prefix starts on its own line. Keep the form `Prefix: [Task](https://cursor.com/agents/<id>):`.
+- Before a user-visible reply, fire the prefix trigger and lead the reply with one of these labels. Each prefix starts on its own line. Keep the form `Prefix: [Task](https://cursor.com/agents/<id>):`.
+- Future Cursor setups install that trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger). Copy the hooks, recorders and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-reply-prefixes).
+- The installed check runs when a turn ends. It reports a miss when the prefix trigger did not fire or the user-visible reply has no prefix line.
+- The check does not rewrite the reply. Until that install, the prefix stays policy. After the install, the stop hook reports the miss.
   - Every prefix is the label, then a colon, then the task name as a markdown link to the worker chat for that task, then a colon.
   - The sentence follows on that same line or the next line.
   - A new prefix always starts a new line.
