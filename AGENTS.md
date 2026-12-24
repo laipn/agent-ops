@@ -68,7 +68,6 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 - The runner decides by trying how many gpu-lane jobs run at once, as [Graphics-card workers and model jobs](#graphics-card-workers-and-model-jobs) explains. A load job followed by parallel worker jobs is the intended pattern for model work.
 - Run one Resolve export at a time. The runner allows one resolve-lane job at a time, which covers Resolve exports.
 - Never change a Resolve project or timeline while Resolve is exporting.
-- Scale local models to free graphics memory while the computer's owner is gaming, with 1 or 2 workers. Policy. When a game takes graphics memory, the runner's overload response also lowers the worker count by itself.
 
 ## Graphics-card workers and model jobs
 
@@ -287,7 +286,7 @@ The runner works best for repeatable, batchable background work split into many 
   - On overload, the runner kills and requeues the newest worker.
   - The runner requeues a job that crashes with an out-of-memory error. Each job gets at most 3 requeues.
   - A worker exits 75 when its model is not loaded, and a job held for the other local model server for 6h ends with exit 75 before it starts.
-- **Do not use the runner for interactive or low-latency tasks.** Jobs run hidden at Idle priority, queue behind earlier work, and wait while the computer's owner plays a game or while the other local model server is active.
+- **Do not use the runner for interactive or low-latency tasks.** Jobs run hidden at Idle priority, queue behind earlier work, and wait while the other local model server is active.
 - **Avoid multi-hour single gpu-lane jobs when the work can be chunked.** A long job keeps its kind active for hours, so other kinds wait. It is costly to kill and requeue, it delays runner reloads, and it loses much of its progress if it is interrupted.
 
 ## Goose
