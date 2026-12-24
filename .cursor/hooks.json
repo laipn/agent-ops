@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeSubmitPrompt": [
+      { "command": "python3 .cursor/hooks/fire_prefix.py", "timeout": 10 },
+      { "command": "python3 .cursor/hooks/fire_question.py", "timeout": 10 },
+      { "command": "python3 .cursor/hooks/fire_next_step.py", "timeout": 10 },
+      { "command": "python3 .cursor/hooks/record_prompt.py", "timeout": 10 },
+      { "command": "python3 .cursor/hooks/ensure_question_tick.py", "timeout": 10 }
+    ],
+    "postToolUse": [
+      { "command": "python3 .cursor/hooks/record_question_tool.py", "timeout": 10 },
+      { "command": "python3 .cursor/hooks/record_next_step_tool.py", "timeout": 10 }
+    ],
+    "afterAgentResponse": [
+      { "command": "python3 .cursor/hooks/record_prefix_reply.py", "timeout": 10 },
+      { "command": "python3 .cursor/hooks/record_question_reply.py", "timeout": 10 },
+      { "command": "python3 .cursor/hooks/record_next_step_reply.py", "timeout": 10 },
+      { "command": "python3 .cursor/hooks/record_reply.py", "timeout": 10 }
+    ],
+    "subagentStop": [
+      { "command": "python3 .cursor/hooks/record_question_subagent.py", "timeout": 10, "loop_limit": 3 }
+    ],
+    "stop": [
+      { "command": "python3 .cursor/hooks/prefix_stop.py", "timeout": 10, "loop_limit": 3 },
+      { "command": "python3 .cursor/hooks/question_stop.py", "timeout": 10, "loop_limit": 3 },
+      { "command": "python3 .cursor/hooks/next_step_stop.py", "timeout": 10, "loop_limit": 3 },
+      { "command": "python3 .cursor/hooks/new_task_handoff_stop.py", "timeout": 10, "loop_limit": 3 },
+      { "command": "python3 .cursor/hooks/question_tick.py", "timeout": 15, "loop_limit": 3 }
+    ]
+  }
+}

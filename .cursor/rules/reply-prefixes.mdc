@@ -1,0 +1,12 @@
+---
+description: Reply prefixes on every user-visible reply
+alwaysApply: true
+---
+
+# Reply prefixes
+
+This rule is always in context. It is context for the agent, not enforcement: the hooks record the prompt and the reply, and the `stop` hook reports a miss.
+
+- Before you reply to the user, fire the prefix event: lead the reply with a prefix in the form `STATUS: [Task](https://cursor.com/agents/<id>):`.
+- Use STATUS, PLAN, EDIT, NEED YOU, CLARIFICATION, WARNING, ANSWER, FOLLOW UP, DONE, or SUMMARY. Put each prefix on its own line, ending at the final colon. Start the sentence on the next line.
+- When a `stop` hook reports a reply prefix miss, rewrite the reply so it starts with a prefix line.

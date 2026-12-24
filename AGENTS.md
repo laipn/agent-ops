@@ -310,9 +310,9 @@ The runner works best for repeatable, batchable background work split into many 
 - Act as soon as the split is clear. Do not wait for the human to ask.
 - Concrete fork trigger: when a design or decision is settled and the next work is a long autonomous land (BUILD/FF, a serial queue, a rebuild) while this tab still has other Q&A or steering, create that session now. Do not keep the land in the same tab until the human asks to fork.
 - When the human requests a new task while this session still has work in progress, start a new session to finish that current work, and take the new task in this session. Do this in particular when the new task would mean suspending the current work. The new session is a Project child / worker with its own chat URL, briefed so it can finish without them.
-- Future Cursor setups install the stop check for that rule from [laipn/agent-trigger](https://github.com/laipn/agent-trigger). Copy the hooks, recorders and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-new-task-while-work-is-running).
+- This repository installs the stop check for that rule from [laipn/agent-trigger](https://github.com/laipn/agent-trigger): the hooks, recorders and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-new-task-while-work-is-running), under `.cursor/`.
 - The installed check runs when a turn ends. It reports a miss when the human gave a new task while work was already running and the reply has no new worker link.
-- The check does not start the session. Until that install, the handoff stays policy. After the install, the stop hook reports the miss.
+- The check does not start the session. The stop hook reports the miss.
 - Keep short status, FAQ answers, and pure background worker reports that need no human steering in the current session.
 - Do not spawn a new session for every minor update or when a background worker with no human conversation is enough.
 - If the human never engages and that session's purpose sits idle for a while, stop or archive it. Do not leave unused sessions open forever.
@@ -327,17 +327,17 @@ The runner works best for repeatable, batchable background work split into many 
 - When a worker goes idle while its task is unfinished, the coordinator checks that worker and sends it the next step.
 - When a worker reports and its task is still unfinished, the coordinator sends that worker the next step before the coordinator ends its turn. A worker notice is not enough.
 - An idle worker with unfinished work is not a reason to stop, unless the work is waiting on user input.
-- Future Cursor setups install that next-step trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger). Copy the hooks, recorders and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-coordinator-next-step).
+- This repository installs that next-step trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger): the hooks, recorders and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-coordinator-next-step), under `.cursor/`.
 - The installed check runs when a turn ends. It reports a miss when a worker reported unfinished work and the coordinator stopped without sending that worker the next step.
-- The check does not send the next step. Until that install, the next step stays policy. After the install, the stop hook reports the miss.
+- The check does not send the next step. The stop hook reports the miss.
 - Make each user question, or a chain of questions on the same point, a tracked task. Keep the tracked task as the record of each question. Do not keep a separate internal question list.
 - On every turn, and at least every 5 minutes, mark each recorded question as being answered, answered, or unanswered. A STATUS line that only says the check is underway does not count as answered. If it is unanswered, fork a worker whose job is that answer.
 - When a question looks answered, keep its task open for an hour. Move it to Done only if the task still has no follow-up.
 - If Loom asks about an old question, un-Done that same task.
 - Dump the open questions every hour unless the same questions were already dumped. Do not block the turn waiting for that answer.
-- Future Cursor setups install that open-question trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger). Copy the hooks, recorders, tick script and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-open-question).
+- This repository installs that open-question trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger): the hooks, recorders, tick script and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-open-question), under `.cursor/`. Cursor has no timer hook, so `.cursor/hooks/ensure_question_tick.py` starts a background loop that runs the tick script every five minutes while the machine stays up.
 - The installed check runs on every turn and at least every 5 minutes. It reports a miss when a recorded question is unanswered, and when a user question has no corresponding tracked task. When a question looks answered, it keeps that task open for an hour. It moves the task to Done only if the task still has no follow-up. If Loom asks about an old question, it un-Dones that same task. Every hour it dumps the open questions unless the same questions were already dumped.
-- The check does not answer the question, start a worker, or wait. Until that install, the open-question rule stays policy. After the install, the stop hook and the 5-minute tick report the miss.
+- The check does not answer the question, start a worker, or wait. The stop hook and the 5-minute tick report the miss.
 - Policy.
 
 ## Implied fixes
@@ -347,9 +347,9 @@ The runner works best for repeatable, batchable background work split into many 
 ## Human-facing messages
 
 - Before a user-visible reply, fire the prefix trigger and lead the reply with one of these labels. Each prefix starts on its own line. Keep the form `Prefix: [Task](https://cursor.com/agents/<id>):`.
-- Future Cursor setups install that trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger). Copy the hooks, recorders and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-reply-prefixes).
+- This repository installs that trigger from [laipn/agent-trigger](https://github.com/laipn/agent-trigger): the hooks, recorders and always-on rule named in its [Cursor doc](https://github.com/laipn/agent-trigger/blob/main/docs/cursor.md#worked-example-reply-prefixes), under `.cursor/`.
 - The installed check runs when a turn ends. It reports a miss when the prefix trigger did not fire or the user-visible reply has no prefix line.
-- The check does not rewrite the reply. Until that install, the prefix stays policy. After the install, the stop hook reports the miss.
+- The check does not rewrite the reply. The stop hook reports the miss.
   - Every prefix is the label, then a colon, then the task name as a markdown link to the worker chat for that task, then a colon.
   - The sentence follows on that same line or the next line.
   - A new prefix always starts a new line.

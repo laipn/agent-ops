@@ -1,0 +1,12 @@
+---
+description: Coordinator sends the next step after an unfinished worker report
+alwaysApply: true
+---
+
+# Coordinator next step
+
+This rule is always in context. It is context for the agent, not enforcement: the hooks record the worker report and the sent next step, and the `stop` hook reports a miss.
+
+- When a worker reports and its task is still unfinished, send that worker the next step before you end the turn.
+- A worker notice is not enough. Telling the user that the worker reported does not send the next step.
+- When a `stop` hook reports a coordinator next-step miss, send each unfinished linked worker its next step before you stop.
