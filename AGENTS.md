@@ -15,6 +15,14 @@ These rules govern how an agent works on the computer and on the shared box. Eac
   - Adding a check, or changing a check's criteria.
 - When the wording of a request seems off, do what the owner clearly meant. When the meaning is unclear, push back with a better wording instead of guessing. Policy.
 
+## Proposed changes
+
+- When Loom proposes or requests a change, check whether the change would lose something useful or conflict with an existing rule. Policy.
+- When it would, say so plainly in the same reply. Name what would be lost, or name the existing rule, and give the reason. Policy.
+- Then follow Loom's decision. A request to make the change is Loom's decision. After that decision, make the change. Policy.
+- After Loom decides, do not hold the change, refuse it, or ask Loom to decide again. Policy.
+- When the change would lose nothing useful and would not conflict with an existing rule, make the requested change without raising a debate. Policy.
+
 ## Working on the computer
 
 - Do computer work only through the hidden job runner (`runner/job_runner.py`). Never use Shell on the computer, because even a listing opens a visible console. Reading and copying files (Read, CopyToBox, CopyFromBox) open no window and are allowed. Policy.
