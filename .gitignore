@@ -28,6 +28,3 @@ job_runner.py.bak*
 
 # Local runner config (machine-specific, never committed)
 runner_local.json
-
-# Live open-question list
-.cursor/open-questions.md
