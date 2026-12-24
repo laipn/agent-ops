@@ -1,0 +1,13 @@
+---
+description: Keep working unless waiting on user input
+alwaysApply: true
+---
+
+# Keep working
+
+This rule is always in context. It is context for the agent, not enforcement. The coordinator next-step stop hook reports a miss when a worker reported unfinished work and the coordinator stopped without sending that worker the next step.
+
+- Keep working. Only block if you are waiting on user-input.
+- An idle worker with unfinished work is not a reason to stop, unless the work is waiting on user input.
+- When a worker goes idle while its task is unfinished, the coordinator checks that worker and sends it the next step.
+- When a worker reports and its task is still unfinished, send that worker the next step before you end the turn. A worker notice is not enough.

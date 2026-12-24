@@ -1,0 +1,21 @@
+---
+description: Record each user question as a tracked task, reclassify it, and fork a worker when it is unanswered
+alwaysApply: true
+---
+
+# Open question
+
+This rule is always in context. It is context for the agent, not enforcement: the hooks record each user question as a tracked task, mark it being answered, answered, or unanswered, dump the open list every hour when that list changed, and the `stop` hook or the 5-minute tick reports a miss.
+
+- Make each user question, or a chain of questions on the same point, a tracked task.
+- Keep the tracked task as the record of each question. Do not keep a separate internal question list.
+- On every turn, and at least every 5 minutes, mark each recorded question as being answered, answered, or unanswered.
+- A STATUS line that only says the check is underway does not count as answered.
+- If a question is unanswered, fork a worker whose job is that answer.
+- When a question looks answered, keep its task open for an hour. Move it to Done only if the task still has no follow-up.
+- If Loom asks about an old question, un-Done that same task.
+- Report a miss when a user question has no corresponding tracked task.
+- Dump the open questions every hour unless the same questions were already dumped.
+- Do not block the turn waiting for that answer.
+- When a `stop` hook or the 5-minute tick reports an open-question miss, fork a worker whose job is that unanswered question before you stop.
+- Cursor has no timer hook. `.cursor/hooks/ensure_question_tick.py` starts a background loop that runs `.cursor/hooks/question_tick.py` every 5 minutes while the machine stays up. If that loop is not running, run `python3 .cursor/hooks/question_tick.py` or subscribe to a 5-minute timer that does.

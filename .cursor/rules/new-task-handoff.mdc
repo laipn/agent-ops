@@ -1,0 +1,12 @@
+---
+description: New-task handoff while work is running
+alwaysApply: true
+---
+
+# New-task handoff
+
+This rule is always in context. It is context for the agent, not enforcement: the hooks in `.cursor/hooks.json` record the prompt and the reply, and the `stop` hook reports a miss.
+
+- When the user gives a new task while work is already running, start a new session to finish the current work, take the new task in this session, and put the new worker chat URL in the reply.
+- Mark work that is still running with a `PLAN:` line, so the stop check can see that work was already running.
+- When a `stop` hook reports a new-task handoff miss, do that handoff and put the new worker chat URL in the reply. The check does not start the session.
