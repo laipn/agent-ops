@@ -4,7 +4,7 @@
 # that is not fully on the GPU is reloaded or admission stops. Goose on 11435
 # is never touched. Tests set RUNNER_OLLAMA_FAKE=1 so this module never starts
 # a real server.
-import json, os, re, subprocess, time, urllib.request
+import json, os, re, subprocess, time, urllib.error, urllib.request
 
 IS_NT = (os.name == "nt")
 CNW = 0x08000000 if IS_NT else 0
@@ -257,6 +257,10 @@ def load_model(model, keep=None, num_ctx=None):
         above = os.environ.get("RUNNER_FAKE_OLLAMA_SPILL_ABOVE")
         size = float(STATE.get("size") or 10e9)
         slots = int(STATE.get("slots") or 1)
+        oom = os.environ.get("RUNNER_FAKE_OLLAMA_OOM_ABOVE")
+        if oom not in (None, "") and slots > int(oom):
+            STATE["model"] = None
+            raise MemoryError("fake Ollama load OOM at %d slots" % slots)
         if above not in (None, "") and slots > int(above):
             STATE["size_vram"] = size * 0.78
         else:
@@ -266,7 +270,17 @@ def load_model(model, keep=None, num_ctx=None):
                        "options": {"num_ctx": num_ctx}}).encode("utf-8")
     req = urllib.request.Request(GENERATE, data=body, method="POST",
                                  headers={"Content-Type": "application/json"})
-    urllib.request.urlopen(req, timeout=600).read()
+    try:
+        urllib.request.urlopen(req, timeout=600).read()
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read().decode("utf-8", "replace")
+        except Exception:
+            detail = str(e)
+        low = detail.lower()
+        if e.code >= 500 and ("out of memory" in low or "cudamalloc" in low or "failed to allocate" in low):
+            raise MemoryError(detail[:300] or str(e))
+        raise RuntimeError("Ollama load HTTP %s: %s" % (e.code, (detail or str(e))[:200]))
     return model_record(model)
 
 
@@ -308,6 +322,8 @@ def ensure_ready(model, slots, log_path=None, num_ctx=None):
             return False, slots, True, "%s spilled: %.1f of %.1f GB on GPU at %d slots" % (
                 model, sv / 1e9, sz / 1e9, slots)
         return True, slots, False, "slots %d; %s fully on GPU" % (slots, model)
+    except MemoryError as e:
+        return False, slots, True, "load OOM at %d slots: %s" % (slots, str(e)[:160])
     except Exception as e:
         return False, slots, False, "%s: %s" % (type(e).__name__, str(e)[:160])
 

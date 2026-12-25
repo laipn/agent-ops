@@ -1,4 +1,4 @@
-"""Tests for runner v6.1.1: the per-kind adaptive num_workers loop of the gpu lane.
+"""Tests for runner v6.1.2: the per-kind adaptive num_workers loop of the gpu lane.
 
   python -m pytest runner/tests            # or: python runner/tests/test_gpu_v600.py
 
@@ -64,7 +64,7 @@ def teardown_module(module=None):
 # ---- defaults and the start ----
 def test_version_and_defaults():
     m = load()
-    assert m.VER == "v6.1.1"
+    assert m.VER == "v6.1.2"
     assert m.LANE_LIMITS["resolve"] == 1
     assert m.LANE_LIMITS["cpu"] == (os.cpu_count() or 1)
     assert (m.SAT_UTIL, m.SAT_WINDOW_S) == (99.0, 60.0)
@@ -738,7 +738,7 @@ def test_e2e_one_kind_at_a_time_and_state_file():
     lines = txt.splitlines()
     starts = [re.search(r" start (\S+) \(timeout", l).group(1) for l in lines if re.search(r" start \S+ \(timeout", l)]
     assert starts == ["d1.py", "d2.py", "x1.py"], starts
-    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.1" in txt
+    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.2" in txt
     st = json.load(open(os.path.join(home, "gpu_workers.json")))
     assert st["kinds"]["other:dry"]["num_workers"] == 1 and st["kinds"]["other:alt"]["num_workers"] == 1
 
@@ -830,6 +830,16 @@ def test_slot_count_follows_worker_count_after_overload():
     assert v == "c.py"
     assert m.kstate(kind)["num_workers"] == 2
     assert m.OL.live_slots() == 2
+
+def test_load_oom_searches_down_until_the_model_fits():
+    m = load({"RUNNER_FAKE_OLLAMA_OOM_ABOVE": "1"}); now = time.time()
+    m.kstate("vision:fa:worker@qwen3-vl:8b-instruct")["num_workers"] = 4
+    ok, cat, msg, info = admit(m, "w.py", now, text=OLJOB)
+    assert ok, msg
+    kind = info[0]
+    assert m.kstate(kind)["num_workers"] == 1
+    assert m.OL.live_slots() == 1
+    assert m.OL.model_fully_on_gpu("qwen3-vl:8b-instruct")
 
 def test_slots_from_log_reads_tail_not_an_old_default():
     m = load()

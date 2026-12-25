@@ -71,7 +71,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics-card workers and model jobs
 
-The runner (`runner/job_runner.py`, v6.1.1) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload. Ollama jobs on port 11434 also go through `runner/ollama_runner.py`, which keeps the server's parallel slot count equal to that worker count.
+The runner (`runner/job_runner.py`, v6.1.2) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload. Ollama jobs on port 11434 also go through `runner/ollama_runner.py`, which keeps the server's parallel slot count equal to that worker count.
 
 This pattern is additive increase, multiplicative decrease (AIMD), as in network congestion control. Here the decrease goes straight to the count of jobs still running, instead of halving.
 
@@ -210,7 +210,7 @@ Since v6.1.0 there is no separate load job. The Ollama runner owns the server on
 - Before an Ollama job starts, the runner starts or restarts 11434 with `OLLAMA_NUM_PARALLEL` equal to that kind's `num_workers`, then loads the model named by `# runner-model:`.
 - Slot count and `num_workers` stay in lockstep. When the worker count rises or falls, the runner restarts 11434 with the matching slot count and reloads the model before more requests run.
 - The gpu lane still forks one more worker at a time until the model spills. A probe that raises `num_workers` first restarts the server with that many slots.
-- A model that is already spilled is not a safe baseline. The runner reloads it fully onto the GPU, lowering slots and workers until the whole model fits, or it stops admitting jobs of that kind.
+- A model that is already spilled is not a safe baseline. The runner reloads it fully onto the GPU, lowering slots and workers until the whole model fits, or it stops admitting jobs of that kind. A load that fails because the GPU is out of memory counts as a spill.
 - `# runner-role: load` is ignored. Worker jobs may still say `# runner-role: worker` and `# runner-model:`.
 - Every request a worker job sends should include a `keep_alive`, for example `"2m"`, so active work keeps the model loaded.
 - Exit 75 still means a job held for Goose for 6h did not run. A worker job may still exit 75 if the model is missing after the runner tried to load it.
