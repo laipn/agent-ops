@@ -1,4 +1,7 @@
-# Hidden lane-based job runner v6.1.3.
+# Hidden lane-based job runner v6.1.4.
+# v6.1.4: HOST LOAD CAP 95%. SWAP_LOAD and CPU_LOAD are 95.0. The runner will not start a job while CPU or RAM is
+#    at or over 95%. If either stays at or over 95% for 16 s it kills the newest running job. The previous RAM lock
+#    was 99%.
 # v6.1.3: DEFER SLOT CHANGES WHILE ASKS ARE IN FLIGHT. While Ollama asks of a kind are running, the live 11434 slot
 #    count stays as it is. A new num_workers is stored as pending_workers and applied only after those asks finish.
 #    Then 11434 is restarted once with the matching slot count. In-flight asks are not killed just because the
@@ -203,7 +206,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v6.1.3"
+VER="v6.1.4"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -652,7 +655,8 @@ UTIL_FULL=_envf("RUNNER_GPU_UTIL_FULL",99)
 UTIL_WINDOW_S=_envf("RUNNER_GPU_UTIL_WINDOW_S",20)
 UTIL_MIN_SAMPLES=4
 SETTLE_S=_envf("RUNNER_OVERLOAD_SETTLE_S",20)
-SWAP_LOAD=99.0; SWAP_S=16.0
+SWAP_LOAD=95.0; SWAP_S=16.0
+CPU_LOAD=95.0
 SHARED_MB=_envf("RUNNER_SHARED_SPILL_MB",512)
 SHARED_S=_envf("RUNNER_SHARED_SPILL_S",16)
 OL_EVERY_S=10.0
@@ -667,7 +671,9 @@ KILLREQ={}   # running gpu job -> why the runner kills it (overload, newest work
 CHANGED={}   # kind -> last time a job of it started or was killed
 FLOORLOG={}  # kind -> last floor warning time
 GPU_SAMPLES=[]
-SIG={"swap_since":None,"ram_load":None,"shared_since":None,"shared_mb":0.0,"shared_per":{},"ol_base":set(),"ol_new":None,"ol_t":0.0,"settle_until":0.0}
+SIG={"swap_since":None,"ram_load":None,"cpu_since":None,"cpu_load":None,"shared_since":None,"shared_mb":0.0,"shared_per":{},"ol_base":set(),"ol_new":None,"ol_t":0.0,"settle_until":0.0}
+CPU_PREV={"idle":None,"total":None}
+CPU_CACHE={"t":0.0,"load":None}
 SHARED_LOGGED=[False]
 def load_wstate():
     try:
@@ -710,6 +716,12 @@ def gpu_sample():
     except Exception: return None
 def mem_status():
     """System RAM: {'load' %, 'avail' MB, 'total' MB}, or None."""
+    fake=os.environ.get("RUNNER_FAKE_RAM_LOAD")
+    if fake not in (None,""):
+        try:
+            load=float(fake); tot=float(os.environ.get("RUNNER_FAKE_RAM_TOTAL_MB","32000"))
+            return {"load":load,"avail":tot*(1.0-load/100.0),"total":tot}
+        except Exception: pass
     try:
         if IS_NT:
             class MS(ctypes.Structure):
@@ -722,6 +734,43 @@ def mem_status():
             k,v=l.split(":",1); d[k]=float(v.split()[0])/1024.0
         return {"load":100.0*(1-d["MemAvailable"]/d["MemTotal"]),"avail":d["MemAvailable"],"total":d["MemTotal"]}
     except Exception: return None
+def cpu_status():
+    """System CPU use in percent, or None until two samples exist or when it cannot be read."""
+    fake=os.environ.get("RUNNER_FAKE_CPU_LOAD")
+    if fake not in (None,""):
+        try: return float(fake)
+        except Exception: pass
+    now=time.time()
+    if CPU_CACHE["load"] is not None and now-CPU_CACHE["t"]<1.0: return CPU_CACHE["load"]
+    try:
+        if IS_NT:
+            class FT(ctypes.Structure):
+                _fields_=[("dwLowDateTime",ctypes.c_ulong),("dwHighDateTime",ctypes.c_ulong)]
+            idle,kern,user=FT(),FT(),FT()
+            if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle),ctypes.byref(kern),ctypes.byref(user)): return None
+            def q(ft): return (int(ft.dwHighDateTime)<<32)|int(ft.dwLowDateTime)
+            idle_v=float(q(idle)); total=float(q(kern)+q(user))   # kernel time includes idle
+        else:
+            parts=open("/proc/stat").readline().split()
+            nums=[float(x) for x in parts[1:]]
+            idle_v=nums[3]+(nums[4] if len(nums)>4 else 0.0); total=sum(nums)
+        prev_idle,prev_total=CPU_PREV["idle"],CPU_PREV["total"]
+        CPU_PREV["idle"]=idle_v; CPU_PREV["total"]=total
+        if prev_total is None: return None
+        dt=total-prev_total; di=idle_v-prev_idle
+        if dt<=0: return CPU_CACHE["load"]
+        load=max(0.0,min(100.0,100.0*(1.0-di/dt)))
+        CPU_CACHE["t"]=now; CPU_CACHE["load"]=load
+        return load
+    except Exception: return None
+def host_cap_reason():
+    """Why a job must not start because CPU or RAM is at or over the 95% cap, or None."""
+    bits=[]
+    m=mem_status()
+    if m and m["load"]>=SWAP_LOAD: bits.append("system RAM at %.0f%%"%m["load"])
+    c=cpu_status()
+    if c is not None and c>=CPU_LOAD: bits.append("CPU at %.0f%%"%c)
+    return "; ".join(bits) if bits else None
 def _job_kind_base(path):
     """(kind key, 'tag'|'inferred'|'none', uses_ollama). Tag '# runner-kind: vision:p4' wins; else inferred from the script when exactly one kind matches; else 'unknown'."""
     kind=None
@@ -1034,6 +1083,9 @@ def util_avg(now):
 def overload_now():
     """Why the computer looks overloaded right now (no sustain needed), or None. Probes never start while this is set."""
     if SIG.get("swap_since") is not None: return "system RAM at %.0f%%"%(SIG.get("ram_load") or 0)
+    if SIG.get("cpu_since") is not None: return "CPU at %.0f%%"%(SIG.get("cpu_load") or 0)
+    cap=host_cap_reason()
+    if cap: return cap
     if SHARED_MB>0 and SIG.get("shared_mb",0)>SHARED_MB: return "%.0f MB shared GPU memory in use by gpu jobs"%SIG["shared_mb"]
     if SIG.get("ol_new"): return "Ollama spilled: "+"; ".join(SIG["ol_new"])
     return None
@@ -1229,6 +1281,8 @@ def gpu_admit(name,src,lp,vram,goose,now=None):
     kind,ksrc,ol=job_kind_cached(src)
     info=(kind,ksrc,ol); tag="kind=%s(%s)"%(kind,ksrc)
     now=time.time() if now is None else now
+    cap=host_cap_reason()
+    if cap: return False,"full","%s: waiting; %s (cap CPU %g%%, RAM %g%%)"%(tag,cap,CPU_LOAD,SWAP_LOAD),info
     probe_tick(now); unlock_tick(now)
     if job_uses_ollama(kind,ol) and not ollama_asks_in_flight(kind):
         ollama_apply_pending(kind,now)
@@ -1315,7 +1369,7 @@ def overload(status,msg,now=None,kind=None,gone=None):
         clear_trim(k)
         lk=k.get("locked_free_vram_mb")
         if victim or gone:
-            CHANGED[kind]=now; SIG["settle_until"]=now+SETTLE_S; SIG["swap_since"]=None; SIG["shared_since"]=None
+            CHANGED[kind]=now; SIG["settle_until"]=now+SETTLE_S; SIG["swap_since"]=None; SIG["cpu_since"]=None; SIG["shared_since"]=None
         save_wstate()
         new=int(k.get("pending_workers") or k["num_workers"])
         warn=floor and now-FLOORLOG.get(kind,-1e18)>=FLOOR_WARN_S
@@ -1433,12 +1487,51 @@ def process_parents():
                 try: out[int(d)]=int(open("/proc/%s/stat"%d).read().rsplit(")",1)[1].split()[1])
                 except Exception: pass
     return out
+def host_sample(now):
+    """Sample CPU and RAM into SIG. Returns an overload event when either stayed at or over the cap for SWAP_S."""
+    m=mem_status(); c=cpu_status()
+    if m:
+        SIG["ram_load"]=m["load"]
+        if m["load"]>=SWAP_LOAD:
+            if SIG["swap_since"] is None: SIG["swap_since"]=now
+        else: SIG["swap_since"]=None
+    if c is not None:
+        SIG["cpu_load"]=c
+        if c>=CPU_LOAD:
+            if SIG.get("cpu_since") is None: SIG["cpu_since"]=now
+        else: SIG["cpu_since"]=None
+    if SIG["swap_since"] is not None and now-SIG["swap_since"]>=SWAP_S:
+        return ("swap","system RAM at %.0f%% for %gs+ (Windows is swapping)"%(SIG.get("ram_load") or 0,SWAP_S))
+    if SIG.get("cpu_since") is not None and now-SIG["cpu_since"]>=SWAP_S:
+        return ("cpu","CPU at %.0f%% for %gs+"%(SIG.get("cpu_load") or 0,SWAP_S))
+    return None
+def host_cap_kill(status,msg,now):
+    """Kill the newest running job after a sustained CPU or RAM cap. Gpu jobs go through overload()."""
+    if gpu_running(): return overload(status,msg,now)
+    if now<SIG.get("settle_until",0.0): return None
+    with STATE:
+        names=list(RUN.keys())
+        if not names: return None
+        victim=names[-1]
+        if victim in KILLREQ: return None
+        KILLREQ[victim]=msg
+        lane=RUN.get(victim)
+    SIG["settle_until"]=now+SETTLE_S; SIG["swap_since"]=None; SIG["cpu_since"]=None
+    rlog("HOST CAP %s: %s; killing the newest running job %s lane=%s"%(status,msg,victim,lane))
+    job_log_line(victim,"RUNNER HOST CAP (%s): %s; this job is the newest running job, so the runner kills it"%(status,msg))
+    return victim
 def gpu_tick(now=None):
-    """One monitor step: sample GPU use, RAM, shared GPU memory, Ollama spills and job output, then react to overload."""
+    """One monitor step: sample GPU use, RAM, CPU, shared GPU memory, Ollama spills and job output, then react to overload."""
     now=time.time() if now is None else now
     with STATE: names=sorted(GJ.keys()); lanes=dict(RUN)
+    host_ev=host_sample(now)
     if not names:
-        SIG.update(swap_since=None,shared_since=None,shared_mb=0.0,shared_per={},ol_new=None); ollama_apply_pending_idle(now); probe_tick(now); unlock_tick(now); return None
+        SIG.update(shared_since=None,shared_mb=0.0,shared_per={},ol_new=None)
+        victim=host_cap_kill(host_ev[0],host_ev[1],now) if host_ev else None
+        if not host_ev:
+            with STATE: idle=not RUN
+            if idle: SIG.update(swap_since=None,cpu_since=None)
+        ollama_apply_pending_idle(now); probe_tick(now); unlock_tick(now); return victim
     if OLLAMA_HOLD["on"] and OLLAMA_HOLD.get("why") and "restarting" not in str(OLLAMA_HOLD.get("why")):
         kind=active_kind(); model=None
         if kind:
@@ -1451,15 +1544,10 @@ def gpu_tick(now=None):
             if ok:
                 OLLAMA_HOLD["on"]=False; OLLAMA_HOLD["why"]=""
                 rlog("OLLAMA HOLD cleared kind=%s: %s lane=gpu"%(kind,msg))
-    s=gpu_sample(); m=mem_status()
+    s=gpu_sample()
     if s:
         s=dict(s); s["t"]=now; GPU_SAMPLES.append(s)
         GPU_SAMPLES[:]=[x for x in GPU_SAMPLES if x["t"]>now-max(60.0,UTIL_WINDOW_S*2,SAT_WINDOW_S+4.0)]
-    if m:
-        SIG["ram_load"]=m["load"]
-        if m["load"]>=SWAP_LOAD:
-            if SIG["swap_since"] is None: SIG["swap_since"]=now
-        else: SIG["swap_since"]=None
     sh=shared_gpu_by_pid() if SHARED_MB>0 else None
     if sh is None:
         SIG["shared_mb"]=0.0; SIG["shared_per"]={}; SIG["shared_since"]=None
@@ -1499,8 +1587,8 @@ def gpu_tick(now=None):
                     flag(k,lanes.get(k,"gpu"),"oom",msg); oom=oom or (k,msg)
         except Exception: pass
     ev=None
-    if SIG["swap_since"] is not None and now-SIG["swap_since"]>=SWAP_S:
-        ev=("swap","system RAM at %.0f%% for %gs+ (Windows is swapping)"%(SIG.get("ram_load") or 0,SWAP_S))
+    if host_ev:
+        ev=host_ev
     elif SIG["shared_since"] is not None and now-SIG["shared_since"]>=SHARED_S:
         top=sorted(SIG["shared_per"].items(),key=lambda kv:-kv[1])
         ev=("shared_spill","GPU jobs spilling to shared memory (DRAM+CPU): %.0f MB shared GPU memory for %gs+ (%s)"%(SIG["shared_mb"],SHARED_S,", ".join("%s %.0f MB"%kv for kv in top if kv[1]>0)))
@@ -1681,6 +1769,12 @@ def schedule():
                 if WAITLOG.get(name+"|lock",0)+60<now: WAITLOG[name+"|lock"]=now; rlog("%s waiting for lock %s held by %s lane=%s"%(name,lock,who,lane))
                 continue
             WAITLOG.pop(name+"|lock",None)
+        cap=host_cap_reason()
+        if cap:
+            ahead+=1
+            if WAITLOG.get(name+"|cap",0)+60<now: WAITLOG[name+"|cap"]=now; rlog("%s waiting: %s (cap CPU %g%%, RAM %g%%) lane=%s"%(name,cap,CPU_LOAD,SWAP_LOAD,lane))
+            continue
+        WAITLOG.pop(name+"|cap",None)
         if lane=="exclusive":
             if running or ahead>0:
                 if WAITLOG.get(name,0)+60<now: WAITLOG[name]=now; rlog("exclusive job %s waiting for %s"%(name,("running "+", ".join("%s[%s]"%(k,v) for k,v in running.items())) if running else "earlier queued jobs"))
@@ -1740,7 +1834,7 @@ def schedule():
         threading.Thread(target=run_job,args=(name,run,lane,to),daemon=False).start()
         WAITLOG.pop(name,None)
 threading.Thread(target=gpu_monitor,daemon=True).start()
-rlog("gpu lane %s: per-kind adaptive num_workers (start 1, ceiling %d, probe +1 when GPU use < %g%% over %gs and no overload, probe window %gs, fixed probe cooldown %gs; a shared-memory lock unlocks when vision jobs stay at or under %g MB shared GPU memory for %gs, or the kind is idle %gs, or %gs after the lock; other locks unlock when free VRAM rises %g MB, the kind is idle %gs, or %gs after the lock; overload = shared GPU memory > %g MB for %gs, RAM >= %g%% for %gs, a new Ollama spill on 11434, or CUDA OOM; kill newest and requeue, at most %d requeues per job); state %s (%d kinds)"%(VER,GPU_MAX_WORKERS,UTIL_FULL,UTIL_WINDOW_S,PROBE_WINDOW_S,PROBE_COOLDOWN_S,SHARED_MB,SHARED_S,UNLOCK_IDLE_S,UNLOCK_AFTER_S,UNLOCK_JUMP_MB,UNLOCK_IDLE_S,UNLOCK_AFTER_S,SHARED_MB,SHARED_S,SWAP_LOAD,SWAP_S,REQUEUE_MAX,WSTATE,len(WS["kinds"])))
+rlog("gpu lane %s: per-kind adaptive num_workers (start 1, ceiling %d, probe +1 when GPU use < %g%% over %gs and no overload, probe window %gs, fixed probe cooldown %gs; a shared-memory lock unlocks when vision jobs stay at or under %g MB shared GPU memory for %gs, or the kind is idle %gs, or %gs after the lock; other locks unlock when free VRAM rises %g MB, the kind is idle %gs, or %gs after the lock; overload = shared GPU memory > %g MB for %gs, RAM >= %g%% for %gs, CPU >= %g%% for %gs, a new Ollama spill on 11434, or CUDA OOM; kill newest and requeue, at most %d requeues per job); host cap CPU %g%% RAM %g%%: no job starts at or over the cap; state %s (%d kinds)"%(VER,GPU_MAX_WORKERS,UTIL_FULL,UTIL_WINDOW_S,PROBE_WINDOW_S,PROBE_COOLDOWN_S,SHARED_MB,SHARED_S,UNLOCK_IDLE_S,UNLOCK_AFTER_S,UNLOCK_JUMP_MB,UNLOCK_IDLE_S,UNLOCK_AFTER_S,SHARED_MB,SHARED_S,SWAP_LOAD,SWAP_S,CPU_LOAD,SWAP_S,REQUEUE_MAX,CPU_LOAD,SWAP_LOAD,WSTATE,len(WS["kinds"])))
 last_hb=0
 while True:
     try:

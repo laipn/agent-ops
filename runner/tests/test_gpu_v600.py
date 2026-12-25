@@ -1,4 +1,4 @@
-"""Tests for runner v6.1.3: the per-kind adaptive num_workers loop of the gpu lane.
+"""Tests for runner v6.1.4: the per-kind adaptive num_workers loop of the gpu lane.
 
   python -m pytest runner/tests            # or: python runner/tests/test_gpu_v600.py
 
@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNNER = os.path.join(os.path.dirname(HERE), "job_runner.py")
 BASE_ENV = {"RUNNER_FAKE_VRAM_FREE_MB": "20000", "RUNNER_FAKE_VRAM_TOTAL_MB": "24000",
+            "RUNNER_FAKE_RAM_LOAD": "10", "RUNNER_FAKE_CPU_LOAD": "10",
             "RUNNER_GOOSE_PS_URL": "http://127.0.0.1:9/api/ps", "RUNNER_NOTIFY_URL": "http://127.0.0.1:9/",
             "RUNNER_OLLAMA_TAGS_URL": "http://127.0.0.1:9/api/tags", "RUNNER_OLLAMA_FAKE": "1"}
 KIND = "vis:p4:worker"
@@ -64,14 +65,14 @@ def teardown_module(module=None):
 # ---- defaults and the start ----
 def test_version_and_defaults():
     m = load()
-    assert m.VER == "v6.1.3"
+    assert m.VER == "v6.1.4"
     assert m.LANE_LIMITS["resolve"] == 1
     assert m.LANE_LIMITS["cpu"] == (os.cpu_count() or 1)
     assert (m.SAT_UTIL, m.SAT_WINDOW_S) == (99.0, 60.0)
     assert (m.GPU_MAX_WORKERS, m.PROBE_COOLDOWN_S, m.PROBE_WINDOW_S) == (64, 30.0, 60.0)
     assert (m.UNLOCK_JUMP_MB, m.UNLOCK_IDLE_S, m.UNLOCK_AFTER_S) == (2048.0, 1800.0, 3600.0)
     assert not hasattr(m, "PROBE_BASE_S") and not hasattr(m, "PROBE_MAX_S")
-    assert (m.UTIL_FULL, m.UTIL_WINDOW_S, m.SHARED_MB, m.SHARED_S, m.SWAP_LOAD, m.SWAP_S) == (99.0, 20.0, 512.0, 16.0, 99.0, 16.0)
+    assert (m.UTIL_FULL, m.UTIL_WINDOW_S, m.SHARED_MB, m.SHARED_S, m.SWAP_LOAD, m.SWAP_S, m.CPU_LOAD) == (99.0, 20.0, 512.0, 16.0, 95.0, 16.0, 95.0)
     assert (m.SETTLE_S, m.REQUEUE_MAX, m.FLOOR_WARN_S) == (20.0, 3, 600.0)
     for gone in ("kind_reserve", "blame_event", "check_suspect", "raise_reserve", "fade_bumps", "expire_kind", "p95", "outstanding", "STATS_MEM", "GPU_STARVE_S", "GPU_MARGIN_MB"):
         assert not hasattr(m, gone), gone
@@ -144,7 +145,7 @@ def test_no_probe_without_enough_samples_or_right_after_a_start():
     assert not ok and "after the last start" in msg
 
 def test_no_probe_when_spilling_or_swapping():
-    for setup in ({"shared_mb": 600.0}, {"swap_since": 1.0, "ram_load": 99.0}, {"ol_new": ["m on :11434 (4.0 of 9.0 GB on GPU)"]}):
+    for setup in ({"shared_mb": 600.0}, {"swap_since": 1.0, "ram_load": 95.0}, {"cpu_since": 1.0, "cpu_load": 95.0}, {"ol_new": ["m on :11434 (4.0 of 9.0 GB on GPU)"]}):
         m = load(); now = time.time()
         running(m, "a.py", t0=now - 100); idle_gpu(m, now); m.SIG.update(setup)
         ok, _, msg, _ = admit(m, "b.py", now)
@@ -565,21 +566,59 @@ def tick_setup(m, now, n=3):
     for i in range(n): running(m, "w%d.py" % i, t0=now - 100 + i)
     m.gpu_sample = lambda: {"used": 1000.0, "free": 23000.0, "total": 24000.0, "util": 50.0}
     m.mem_status = lambda: {"load": 50.0, "avail": 8000.0, "total": 32000.0}
+    m.cpu_status = lambda: 50.0
     m.shared_gpu_by_pid = lambda: {}
 
 def test_tick_ram_swap_sustained_kills_newest():
     m = load(); now = time.time(); tick_setup(m, now)
-    m.mem_status = lambda: {"load": 99.0, "avail": 500.0, "total": 32000.0}
+    m.mem_status = lambda: {"load": 95.0, "avail": 500.0, "total": 32000.0}
     assert m.gpu_tick(now) is None and m.gpu_tick(now + 10) is None
     assert m.gpu_tick(now + 16) == "w2.py"
     assert m.kstate(KIND)["num_workers"] == 2
-    with m.STATE: assert m.JERR["w0.py"]["swap"].startswith("system RAM at 99%")
+    with m.STATE: assert m.JERR["w0.py"]["swap"].startswith("system RAM at 95%")
 
 def test_tick_brief_ram_peak_is_ignored():
     m = load(); now = time.time(); tick_setup(m, now)
-    loads = iter([99.0, 99.0, 80.0, 99.0, 99.0])
-    m.mem_status = lambda: {"load": next(loads), "avail": 500.0, "total": 32000.0}
-    for t in (0, 8, 10, 12, 20): assert m.gpu_tick(now + t) is None
+    cur = {"load": 50.0}
+    m.mem_status = lambda: {"load": cur["load"], "avail": 500.0, "total": 32000.0}
+    for t, pct in ((0, 95.0), (8, 95.0), (10, 80.0), (12, 95.0), (20, 95.0)):
+        cur["load"] = pct
+        assert m.gpu_tick(now + t) is None
+
+def test_tick_cpu_sustained_kills_newest():
+    m = load(); now = time.time(); tick_setup(m, now)
+    m.cpu_status = lambda: 95.0
+    assert m.gpu_tick(now) is None and m.gpu_tick(now + 10) is None
+    assert m.gpu_tick(now + 16) == "w2.py"
+    assert m.kstate(KIND)["num_workers"] == 2
+    with m.STATE: assert m.JERR["w0.py"]["cpu"].startswith("CPU at 95%")
+
+def test_tick_brief_cpu_peak_is_ignored():
+    m = load(); now = time.time(); tick_setup(m, now)
+    cur = {"load": 50.0}
+    m.cpu_status = lambda: cur["load"]
+    for t, pct in ((0, 95.0), (8, 95.0), (10, 80.0), (12, 95.0), (20, 95.0)):
+        cur["load"] = pct
+        assert m.gpu_tick(now + t) is None
+
+def test_admit_waits_when_cpu_or_ram_is_at_the_cap():
+    m = load(); now = time.time()
+    m.mem_status = lambda: {"load": 95.0, "avail": 500.0, "total": 32000.0}
+    ok, cat, msg, _ = admit(m, "a.py", now)
+    assert not ok and cat == "full" and "RAM" in msg, msg
+    m = load(); now = time.time()
+    m.cpu_status = lambda: 95.0
+    ok, cat, msg, _ = admit(m, "a.py", now)
+    assert not ok and cat == "full" and "CPU" in msg, msg
+
+def test_host_cap_kills_newest_cpu_job_when_no_gpu_job_runs():
+    m = load(); now = time.time()
+    with m.STATE: m.RUN["old.py"] = "cpu"; m.RUN["new.py"] = "cpu"
+    m.mem_status = lambda: {"load": 50.0, "avail": 8000.0, "total": 32000.0}
+    m.cpu_status = lambda: 95.0
+    assert m.gpu_tick(now) is None
+    assert m.gpu_tick(now + 16) == "new.py"
+    assert "new.py" in m.KILLREQ and "old.py" not in m.KILLREQ
 
 def test_tick_shared_gpu_memory_spill_kills_newest():
     m = load(); now = time.time(); tick_setup(m, now)
@@ -743,7 +782,7 @@ def test_e2e_one_kind_at_a_time_and_state_file():
     lines = txt.splitlines()
     starts = [re.search(r" start (\S+) \(timeout", l).group(1) for l in lines if re.search(r" start \S+ \(timeout", l)]
     assert starts == ["d1.py", "d2.py", "x1.py"], starts
-    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.3" in txt
+    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.4" in txt
     st = json.load(open(os.path.join(home, "gpu_workers.json")))
     assert st["kinds"]["other:dry"]["num_workers"] == 1 and st["kinds"]["other:alt"]["num_workers"] == 1
 

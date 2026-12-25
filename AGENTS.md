@@ -71,7 +71,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics-card workers and model jobs
 
-The runner (`runner/job_runner.py`, v6.1.3) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
+The runner (`runner/job_runner.py`, v6.1.4) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
 
 Ollama jobs on port 11434 also go through `runner/ollama_runner.py`. While asks are in flight, that helper leaves the live slot count alone. After those asks finish, it applies the new `num_workers` and restarts the server once with the matching slot count.
 
@@ -137,7 +137,7 @@ The file also counts, under `requeues`, how often the runner requeued each job. 
   - On Windows, the runner reads the `GPU Process Memory\Shared Usage` counter without opening a window. Without the counter, or on other systems, the runner skips this check.
   - A value of 0 turns the check off.
 - **Ollama spill.** A model on the runner's Ollama (port 11434) shows `size_vram` below `size` in `GET /api/ps`. An already-spilled model counts. The Ollama runner restarts 11434, reloads the model fully onto the GPU, and lowers slots and `num_workers` until it fits. If even one slot still spills, it stops admitting jobs of that kind. Port 11435 belongs to the other local model server, and a spill there never counts.
-- **Swapping.** System memory use stays at 99% or more for 16s.
+- **Host CPU or memory cap.** The runner will not start a job while CPU or RAM is at or over 95% (`CPU_LOAD`, `SWAP_LOAD`). If either stays at or over 95% for 16s, it kills the newest running job. The previous RAM lock was 99%.
 - **Out of memory.** A running gpu-lane job prints out-of-memory text, or a gpu-lane job exits non-zero with out-of-memory text or the `STATUS_NO_MEMORY` exit code.
 
 ### Responding to overload
