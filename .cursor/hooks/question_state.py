@@ -798,9 +798,8 @@ def mark_reply(state, reply, now=None):
     for item in items:
         if item["status"] in {STATUS_UNANSWERED, STATUS_BEING_ANSWERED}:
             if task_reply_covers(item, reply, open_count):
-                item["status"] = STATUS_DONE
+                item["status"] = STATUS_ANSWERED
                 item["answered_at"] = stamp
-                item["done_at"] = stamp
                 item["worker_id"] = None
                 item["forked_at"] = None
     return _save_tasks(state, items)
@@ -840,6 +839,7 @@ def mark_worker_finished(state, worker_id, report=None, now=None):
 def reclassify(state, now=None):
     stamp = time.time() if now is None else now
     interval = check_interval_s()
+    done_after = done_interval_s()
     items = _task_items(state)
     for item in items:
         if item["status"] == STATUS_DONE:
@@ -860,8 +860,9 @@ def reclassify(state, now=None):
             if followup_at is not None and followup_at > answered_at:
                 reopen_task(item, stamp)
                 continue
-            item["status"] = STATUS_DONE
-            item["done_at"] = stamp
+            if item["status"] == STATUS_ANSWERED and stamp - answered_at >= done_after:
+                item["status"] = STATUS_DONE
+                item["done_at"] = stamp
             item["checked_at"] = stamp
             continue
         if item["status"] == STATUS_BEING_ANSWERED:

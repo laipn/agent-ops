@@ -1,6 +1,6 @@
 """subagentStop recorder: reclassify a question when its forked worker finishes.
 
-If the worker report answers the question, move its task to Done right away.
+If the worker report answers the question, keep its task open for an hour.
 If the worker finished without that answer, mark the question unanswered.
 This hook does not start a worker and does not wait.
 """
