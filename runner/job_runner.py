@@ -1,4 +1,7 @@
-# Hidden lane-based job runner v6.1.4.
+# Hidden lane-based job runner v6.1.5.
+# v6.1.5: PAUSE GAMING HOLD AT THE HOST CAP. A job whose name contains pause_gaming may start while CPU or RAM is
+#    at or over 95%, and the host cap does not kill that hold. Other jobs still wait and can still be stopped at 95%.
+#    SWAP_LOAD and CPU_LOAD stay 95.0.
 # v6.1.4: HOST LOAD CAP 95%. SWAP_LOAD and CPU_LOAD are 95.0. The runner will not start a job while CPU or RAM is
 #    at or over 95%. If either stays at or over 95% for 16 s it kills the newest running job. The previous RAM lock
 #    was 99%.
@@ -206,7 +209,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v6.1.4"
+VER="v6.1.5"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -771,6 +774,9 @@ def host_cap_reason():
     c=cpu_status()
     if c is not None and c>=CPU_LOAD: bits.append("CPU at %.0f%%"%c)
     return "; ".join(bits) if bits else None
+def is_pause_gaming_hold(name):
+    """True for a gaming-pause hold. These may start at the 95% host cap, and the cap does not kill them."""
+    return "pause_gaming" in (name or "").lower()
 def _job_kind_base(path):
     """(kind key, 'tag'|'inferred'|'none', uses_ollama). Tag '# runner-kind: vision:p4' wins; else inferred from the script when exactly one kind matches; else 'unknown'."""
     kind=None
@@ -1282,7 +1288,7 @@ def gpu_admit(name,src,lp,vram,goose,now=None):
     info=(kind,ksrc,ol); tag="kind=%s(%s)"%(kind,ksrc)
     now=time.time() if now is None else now
     cap=host_cap_reason()
-    if cap: return False,"full","%s: waiting; %s (cap CPU %g%%, RAM %g%%)"%(tag,cap,CPU_LOAD,SWAP_LOAD),info
+    if cap and not is_pause_gaming_hold(name): return False,"full","%s: waiting; %s (cap CPU %g%%, RAM %g%%)"%(tag,cap,CPU_LOAD,SWAP_LOAD),info
     probe_tick(now); unlock_tick(now)
     if job_uses_ollama(kind,ol) and not ollama_asks_in_flight(kind):
         ollama_apply_pending(kind,now)
@@ -1348,8 +1354,11 @@ def overload(status,msg,now=None,kind=None,gone=None):
         k=kstate(kind); old=k["num_workers"]; was_probe=bool(k.get("probing")); victim=None
         if gone: left=len(run)
         elif len(run)>1:
-            victim=run[-1][0]; left=len(run)-1
-            with STATE: KILLREQ[victim]="overload %s, newest of %d running %s workers"%(status,len(run),kind)
+            cand=[x for x in run if not is_pause_gaming_hold(x[0])]
+            if cand:
+                victim=cand[-1][0]; left=len(run)-1
+                with STATE: KILLREQ[victim]="overload %s, newest of %d running %s workers"%(status,len(run),kind)
+            else: left=len(run)
         else: left=len(run)
         floor=(victim is None and not gone) or (gone and left==0)
         new_want=max(1,min(old,left))
@@ -1506,11 +1515,11 @@ def host_sample(now):
         return ("cpu","CPU at %.0f%% for %gs+"%(SIG.get("cpu_load") or 0,SWAP_S))
     return None
 def host_cap_kill(status,msg,now):
-    """Kill the newest running job after a sustained CPU or RAM cap. Gpu jobs go through overload()."""
+    """Kill the newest running job after a sustained CPU or RAM cap. Gpu jobs go through overload(). A pause_gaming hold is not killed."""
     if gpu_running(): return overload(status,msg,now)
     if now<SIG.get("settle_until",0.0): return None
     with STATE:
-        names=list(RUN.keys())
+        names=[n for n in RUN.keys() if not is_pause_gaming_hold(n)]
         if not names: return None
         victim=names[-1]
         if victim in KILLREQ: return None
@@ -1770,7 +1779,7 @@ def schedule():
                 continue
             WAITLOG.pop(name+"|lock",None)
         cap=host_cap_reason()
-        if cap:
+        if cap and not is_pause_gaming_hold(name):
             ahead+=1
             if WAITLOG.get(name+"|cap",0)+60<now: WAITLOG[name+"|cap"]=now; rlog("%s waiting: %s (cap CPU %g%%, RAM %g%%) lane=%s"%(name,cap,CPU_LOAD,SWAP_LOAD,lane))
             continue
@@ -1834,7 +1843,7 @@ def schedule():
         threading.Thread(target=run_job,args=(name,run,lane,to),daemon=False).start()
         WAITLOG.pop(name,None)
 threading.Thread(target=gpu_monitor,daemon=True).start()
-rlog("gpu lane %s: per-kind adaptive num_workers (start 1, ceiling %d, probe +1 when GPU use < %g%% over %gs and no overload, probe window %gs, fixed probe cooldown %gs; a shared-memory lock unlocks when vision jobs stay at or under %g MB shared GPU memory for %gs, or the kind is idle %gs, or %gs after the lock; other locks unlock when free VRAM rises %g MB, the kind is idle %gs, or %gs after the lock; overload = shared GPU memory > %g MB for %gs, RAM >= %g%% for %gs, CPU >= %g%% for %gs, a new Ollama spill on 11434, or CUDA OOM; kill newest and requeue, at most %d requeues per job); host cap CPU %g%% RAM %g%%: no job starts at or over the cap; state %s (%d kinds)"%(VER,GPU_MAX_WORKERS,UTIL_FULL,UTIL_WINDOW_S,PROBE_WINDOW_S,PROBE_COOLDOWN_S,SHARED_MB,SHARED_S,UNLOCK_IDLE_S,UNLOCK_AFTER_S,UNLOCK_JUMP_MB,UNLOCK_IDLE_S,UNLOCK_AFTER_S,SHARED_MB,SHARED_S,SWAP_LOAD,SWAP_S,CPU_LOAD,SWAP_S,REQUEUE_MAX,CPU_LOAD,SWAP_LOAD,WSTATE,len(WS["kinds"])))
+rlog("gpu lane %s: per-kind adaptive num_workers (start 1, ceiling %d, probe +1 when GPU use < %g%% over %gs and no overload, probe window %gs, fixed probe cooldown %gs; a shared-memory lock unlocks when vision jobs stay at or under %g MB shared GPU memory for %gs, or the kind is idle %gs, or %gs after the lock; other locks unlock when free VRAM rises %g MB, the kind is idle %gs, or %gs after the lock; overload = shared GPU memory > %g MB for %gs, RAM >= %g%% for %gs, CPU >= %g%% for %gs, a new Ollama spill on 11434, or CUDA OOM; kill newest and requeue, at most %d requeues per job); host cap CPU %g%% RAM %g%%: no job starts at or over the cap, except a pause_gaming hold, which the cap also does not kill; state %s (%d kinds)"%(VER,GPU_MAX_WORKERS,UTIL_FULL,UTIL_WINDOW_S,PROBE_WINDOW_S,PROBE_COOLDOWN_S,SHARED_MB,SHARED_S,UNLOCK_IDLE_S,UNLOCK_AFTER_S,UNLOCK_JUMP_MB,UNLOCK_IDLE_S,UNLOCK_AFTER_S,SHARED_MB,SHARED_S,SWAP_LOAD,SWAP_S,CPU_LOAD,SWAP_S,REQUEUE_MAX,CPU_LOAD,SWAP_LOAD,WSTATE,len(WS["kinds"])))
 last_hb=0
 while True:
     try:

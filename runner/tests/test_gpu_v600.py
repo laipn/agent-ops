@@ -1,4 +1,4 @@
-"""Tests for runner v6.1.4: the per-kind adaptive num_workers loop of the gpu lane.
+"""Tests for runner v6.1.5: the per-kind adaptive num_workers loop of the gpu lane.
 
   python -m pytest runner/tests            # or: python runner/tests/test_gpu_v600.py
 
@@ -65,7 +65,7 @@ def teardown_module(module=None):
 # ---- defaults and the start ----
 def test_version_and_defaults():
     m = load()
-    assert m.VER == "v6.1.4"
+    assert m.VER == "v6.1.5"
     assert m.LANE_LIMITS["resolve"] == 1
     assert m.LANE_LIMITS["cpu"] == (os.cpu_count() or 1)
     assert (m.SAT_UTIL, m.SAT_WINDOW_S) == (99.0, 60.0)
@@ -620,6 +620,43 @@ def test_host_cap_kills_newest_cpu_job_when_no_gpu_job_runs():
     assert m.gpu_tick(now + 16) == "new.py"
     assert "new.py" in m.KILLREQ and "old.py" not in m.KILLREQ
 
+def test_pause_gaming_hold_is_named():
+    m = load()
+    assert m.is_pause_gaming_hold("bm_agentops_pause_gaming_20261225c.py")
+    assert m.is_pause_gaming_hold("PAUSE_GAMING.py")
+    assert not m.is_pause_gaming_hold("bm_fa_feed_v613.py")
+    assert m.SWAP_LOAD == 95.0 and m.CPU_LOAD == 95.0
+
+def test_admit_allows_pause_gaming_hold_when_cpu_or_ram_is_at_the_cap():
+    m = load(); now = time.time()
+    m.cpu_status = lambda: 98.0
+    ok, cat, msg, _ = admit(m, "bm_agentops_pause_gaming_hold.py", now)
+    assert ok and cat == "fit", msg
+    m = load(); now = time.time()
+    m.mem_status = lambda: {"load": 98.0, "avail": 500.0, "total": 32000.0}
+    ok, cat, msg, _ = admit(m, "bm_agentops_pause_gaming_hold.py", now)
+    assert ok and cat == "fit", msg
+
+def test_host_cap_does_not_kill_pause_gaming_hold():
+    m = load(); now = time.time()
+    with m.STATE: m.RUN["bm_agentops_pause_gaming_hold.py"] = "exclusive"
+    m.mem_status = lambda: {"load": 50.0, "avail": 8000.0, "total": 32000.0}
+    m.cpu_status = lambda: 98.0
+    assert m.gpu_tick(now) is None
+    assert m.gpu_tick(now + 16) is None
+    assert "bm_agentops_pause_gaming_hold.py" not in m.KILLREQ
+
+def test_host_cap_kills_other_job_and_leaves_pause_gaming_hold():
+    m = load(); now = time.time()
+    with m.STATE:
+        m.RUN["work.py"] = "cpu"
+        m.RUN["bm_agentops_pause_gaming_hold.py"] = "exclusive"
+    m.mem_status = lambda: {"load": 50.0, "avail": 8000.0, "total": 32000.0}
+    m.cpu_status = lambda: 98.0
+    assert m.gpu_tick(now) is None
+    assert m.gpu_tick(now + 16) == "work.py"
+    assert "work.py" in m.KILLREQ and "bm_agentops_pause_gaming_hold.py" not in m.KILLREQ
+
 def test_tick_shared_gpu_memory_spill_kills_newest():
     m = load(); now = time.time(); tick_setup(m, now)
     with m.STATE: m.RPID.update({"w0.py": 100, "w1.py": 200, "w2.py": 300})
@@ -782,7 +819,7 @@ def test_e2e_one_kind_at_a_time_and_state_file():
     lines = txt.splitlines()
     starts = [re.search(r" start (\S+) \(timeout", l).group(1) for l in lines if re.search(r" start \S+ \(timeout", l)]
     assert starts == ["d1.py", "d2.py", "x1.py"], starts
-    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.4" in txt
+    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.5" in txt
     st = json.load(open(os.path.join(home, "gpu_workers.json")))
     assert st["kinds"]["other:dry"]["num_workers"] == 1 and st["kinds"]["other:alt"]["num_workers"] == 1
 
@@ -800,6 +837,24 @@ def test_e2e_oom_crash_is_requeued_then_succeeds():
     assert "REQUEUED (runner)" in jl and jl.rstrip().endswith("EXIT CODE 0")
     st = json.load(open(os.path.join(home, "gpu_workers.json")))
     assert "o1.py" not in st["requeues"]
+
+def test_e2e_pause_gaming_hold_starts_while_cpu_is_over_the_cap():
+    home = tempfile.mkdtemp(prefix="v615_hold_"); HOMES.append(home)
+    hold = "# runner-readonly: yes\n# runner-notify: never\nimport time\ntime.sleep(3)\n"
+    txt = run_runner(home, [("bm_agentops_pause_gaming_e2e.py", hold)],
+                     lambda t: " start bm_agentops_pause_gaming_e2e.py " in t,
+                     timeout=40, extra={"RUNNER_FAKE_CPU_LOAD": "98"})
+    assert " start bm_agentops_pause_gaming_e2e.py " in txt, txt[-2000:]
+    assert "HOST CAP" not in txt
+
+def test_e2e_other_job_waits_while_cpu_is_over_the_cap():
+    home = tempfile.mkdtemp(prefix="v615_wait_"); HOMES.append(home)
+    body = "# runner-lane: cpu\n# runner-readonly: yes\n# runner-notify: never\nprint('no')\n"
+    txt = run_runner(home, [("work.py", body)],
+                     lambda t: "work.py waiting:" in t and "CPU" in t,
+                     timeout=25, extra={"RUNNER_FAKE_CPU_LOAD": "98"})
+    assert "work.py waiting:" in txt and "CPU" in txt, txt[-2000:]
+    assert " start work.py " not in txt
 
 # ---- v6.1.0 Ollama runner ----
 OLJOB = ("# runner-lane: gpu\n# runner-kind: vision:fa\n# runner-role: worker\n"
