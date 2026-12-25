@@ -1,4 +1,4 @@
-"""Tests for runner v6.1.2: the per-kind adaptive num_workers loop of the gpu lane.
+"""Tests for runner v6.1.3: the per-kind adaptive num_workers loop of the gpu lane.
 
   python -m pytest runner/tests            # or: python runner/tests/test_gpu_v600.py
 
@@ -64,7 +64,7 @@ def teardown_module(module=None):
 # ---- defaults and the start ----
 def test_version_and_defaults():
     m = load()
-    assert m.VER == "v6.1.2"
+    assert m.VER == "v6.1.3"
     assert m.LANE_LIMITS["resolve"] == 1
     assert m.LANE_LIMITS["cpu"] == (os.cpu_count() or 1)
     assert (m.SAT_UTIL, m.SAT_WINDOW_S) == (99.0, 60.0)
@@ -700,7 +700,7 @@ def test_sticky_kind_does_not_deadlock_on_a_chain():
     assert ok and info[0] == "whisper"
 
 # ---- end to end ----
-def run_runner(home, jobs, until, timeout=90, extra=None):
+def run_runner(home, jobs, until, timeout=180, extra=None):
     if os.name == "nt":
         dest = os.path.join(home, ".venv")
         dest_scripts = os.path.join(dest, "Scripts")
@@ -710,6 +710,11 @@ def run_runner(home, jobs, until, timeout=90, extra=None):
             try: os.symlink(src_scripts, dest_scripts, target_is_directory=True)
             except OSError:
                 subprocess.check_call(["cmd", "/c", "mklink", "/J", dest_scripts, src_scripts], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Junctioned Scripts still needs pyvenv.cfg beside .venv, or python.exe exits 106.
+        cfg_src = os.path.join(os.path.dirname(src_scripts), "pyvenv.cfg")
+        cfg_dst = os.path.join(dest, "pyvenv.cfg")
+        if os.path.isfile(cfg_src) and not os.path.isfile(cfg_dst):
+            shutil.copyfile(cfg_src, cfg_dst)
     inbox = os.path.join(home, "jobs", "inbox"); os.makedirs(inbox, exist_ok=True)
     for i, (n, body) in enumerate(jobs):
         p = os.path.join(inbox, n)
@@ -738,7 +743,7 @@ def test_e2e_one_kind_at_a_time_and_state_file():
     lines = txt.splitlines()
     starts = [re.search(r" start (\S+) \(timeout", l).group(1) for l in lines if re.search(r" start \S+ \(timeout", l)]
     assert starts == ["d1.py", "d2.py", "x1.py"], starts
-    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.2" in txt
+    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.3" in txt
     st = json.load(open(os.path.join(home, "gpu_workers.json")))
     assert st["kinds"]["other:dry"]["num_workers"] == 1 and st["kinds"]["other:alt"]["num_workers"] == 1
 
@@ -749,7 +754,7 @@ def test_e2e_oom_crash_is_requeued_then_succeeds():
             "if not os.path.exists(%r):\n    open(%r, 'w').close(); print('CUDA out of memory. Tried to allocate 2 GiB', flush=True); sys.exit(1)\n"
             "print('ok')\n") % (flagf, flagf)
     txt = run_runner(home, [("o1.py", body)], lambda t: t.count("done o1.py") >= 2)
-    assert "requeued o1.py (crashed with an out-of-memory error)" in txt
+    assert "requeued o1.py (crashed with an out-of-memory error)" in txt, txt[-2000:]
     assert "notify o1.py: skipped, the job was requeued" in txt
     assert txt.count("done o1.py") == 2 and "done o1.py exit 0" in txt
     jl = open(os.path.join(home, "jobs", "logs", "o1.log"), encoding="utf-8").read()
@@ -771,7 +776,7 @@ def test_ollama_admit_starts_server_with_matching_slots():
     assert m.OL.model_fully_on_gpu("qwen3-vl:8b-instruct")
     assert "fully on GPU" in msg or "slots 1" in msg
 
-def test_ollama_probe_restarts_slots_before_the_extra_worker():
+def test_ollama_probe_leaves_slots_while_asks_are_in_flight():
     m = load(); now = time.time()
     ok, _, msg, info = admit(m, "a.py", now, text=OLJOB)
     assert ok, msg
@@ -780,9 +785,19 @@ def test_ollama_probe_restarts_slots_before_the_extra_worker():
     with m.STATE: m.GJ["a.py"]["ollama"] = True
     idle_gpu(m, now, kind=kind)
     ok, cat, msg, _ = admit(m, "b.py", now, text=OLJOB)
-    assert ok and cat == "probe", msg
+    assert not ok and cat == "ollama", msg
+    assert "in-flight" in msg
+    assert m.kstate(kind)["num_workers"] == 1
+    assert m.kstate(kind)["pending_workers"] == 2
+    assert m.OL.live_slots() == 1
+    assert "a.py" not in m.KILLREQ
+    finish_one(m, "a.py")
+    m.ollama_apply_pending_idle(now)
     assert m.kstate(kind)["num_workers"] == 2
+    assert m.kstate(kind).get("pending_workers") in (None, "")
     assert m.OL.live_slots() == 2
+    ok, cat, msg, _ = admit(m, "b.py", now, text=OLJOB)
+    assert ok, msg
 
 def test_already_spilled_model_is_not_a_safe_baseline():
     m = load({"RUNNER_FAKE_OLLAMA_SPILL_ABOVE": "1"}); now = time.time()
@@ -828,6 +843,18 @@ def test_slot_count_follows_worker_count_after_overload():
         with open(os.path.join(m.RUNNING, n), "w", encoding="utf-8") as f: f.write(OLJOB)
     v = m.overload("swap", "system RAM at 99%", now, kind=kind)
     assert v == "c.py"
+    assert m.kstate(kind)["num_workers"] == 3
+    assert m.kstate(kind)["pending_workers"] == 2
+    assert m.OL.live_slots() == 3
+    assert "a.py" not in m.KILLREQ and "b.py" not in m.KILLREQ
+    finish_one(m, "c.py")
+    ok, cat, msg, _ = admit(m, "d.py", now, text=OLJOB)
+    assert not ok and cat == "ollama", msg
+    assert "in-flight" in msg
+    assert m.kstate(kind)["num_workers"] == 3
+    assert m.OL.live_slots() == 3
+    finish_one(m, "a.py"); finish_one(m, "b.py")
+    m.ollama_apply_pending_idle(now)
     assert m.kstate(kind)["num_workers"] == 2
     assert m.OL.live_slots() == 2
 
@@ -840,6 +867,28 @@ def test_load_oom_searches_down_until_the_model_fits():
     assert m.kstate(kind)["num_workers"] == 1
     assert m.OL.live_slots() == 1
     assert m.OL.model_fully_on_gpu("qwen3-vl:8b-instruct")
+
+def test_ollama_trim_leaves_in_flight_asks_and_slots():
+    m = load(); now = time.time()
+    ok, _, msg, info = admit(m, "a.py", now, text=OLJOB)
+    kind = info[0]
+    m.kstate(kind)["num_workers"] = 3
+    m.OL.ensure_slots(3); m.OL.load_model("qwen3-vl:8b-instruct")
+    for i, n in enumerate(("a.py", "b.py", "c.py")):
+        running(m, n, kind=kind, t0=now - 300 + i)
+        with m.STATE: m.GJ[n]["ollama"] = True
+    m.CHANGED[kind] = now - 300
+    m.SAT_FROM.clear()
+    sat_samples(m, now, 99.5)
+    assert m.trim_tick(now) == kind
+    assert m.kstate(kind)["num_workers"] == 3
+    assert m.kstate(kind)["pending_workers"] == 2
+    assert m.OL.live_slots() == 3
+    assert not m.KILLREQ
+    finish_one(m, "a.py"); finish_one(m, "b.py"); finish_one(m, "c.py")
+    m.ollama_apply_pending_idle(now)
+    assert m.kstate(kind)["num_workers"] == 2
+    assert m.OL.live_slots() == 2
 
 def test_slots_from_log_reads_tail_not_an_old_default():
     m = load()

@@ -1,9 +1,10 @@
 # Ollama-specific helper for the hidden job runner.
-# Owns the runner's Ollama on 127.0.0.1:11434: parallel slots stay equal to the
-# gpu kind's num_workers, the named model is loaded by this helper, and a model
-# that is not fully on the GPU is reloaded or admission stops. Goose on 11435
-# is never touched. Tests set RUNNER_OLLAMA_FAKE=1 so this module never starts
-# a real server.
+# Owns the runner's Ollama on 127.0.0.1:11434: parallel slots match the gpu
+# kind's num_workers after in-flight asks finish, the named model is loaded by
+# this helper, and a model that is not fully on the GPU is reloaded or admission
+# stops. While asks are in flight the live slot count stays as it is. Goose on
+# 11435 is never touched. Tests set RUNNER_OLLAMA_FAKE=1 so this module never
+# starts a real server.
 import json, os, re, subprocess, time, urllib.error, urllib.request
 
 IS_NT = (os.name == "nt")

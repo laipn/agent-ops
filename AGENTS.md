@@ -65,13 +65,15 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics card and exports
 
-- The runner decides by trying how many gpu-lane jobs run at once, as [Graphics-card workers and model jobs](#graphics-card-workers-and-model-jobs) explains. Ollama model work uses the Ollama runner: it loads the model and keeps parallel slots equal to the worker count.
+- The runner decides by trying how many gpu-lane jobs run at once, as [Graphics-card workers and model jobs](#graphics-card-workers-and-model-jobs) explains. Ollama model work uses the Ollama runner: it loads the model and, after in-flight asks finish, keeps parallel slots equal to the worker count.
 - Run one Resolve export at a time. The runner allows one resolve-lane job at a time, which covers Resolve exports.
 - Never change a Resolve project or timeline while Resolve is exporting.
 
 ## Graphics-card workers and model jobs
 
-The runner (`runner/job_runner.py`, v6.1.2) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload. Ollama jobs on port 11434 also go through `runner/ollama_runner.py`, which keeps the server's parallel slot count equal to that worker count.
+The runner (`runner/job_runner.py`, v6.1.3) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
+
+Ollama jobs on port 11434 also go through `runner/ollama_runner.py`. While asks are in flight, that helper leaves the live slot count alone. After those asks finish, it applies the new `num_workers` and restarts the server once with the matching slot count.
 
 This pattern is additive increase, multiplicative decrease (AIMD), as in network congestion control. Here the decrease goes straight to the count of jobs still running, instead of halving.
 
@@ -207,9 +209,10 @@ The runner flags a gpu-lane job as using Ollama when its script mentions `ollama
 
 Since v6.1.0 there is no separate load job. The Ollama runner owns the server on `127.0.0.1:11434`. It never touches Goose on `11435`.
 
-- Before an Ollama job starts, the runner starts or restarts 11434 with `OLLAMA_NUM_PARALLEL` equal to that kind's `num_workers`, then loads the model named by `# runner-model:`.
-- Slot count and `num_workers` stay in lockstep. When the worker count rises or falls, the runner restarts 11434 with the matching slot count and reloads the model before more requests run.
-- The gpu lane still forks one more worker at a time until the model spills. A probe that raises `num_workers` first restarts the server with that many slots.
+- Before an Ollama job starts, and only when no asks of that kind are in flight, the runner starts or restarts 11434 with `OLLAMA_NUM_PARALLEL` equal to that kind's `num_workers`, then loads the model named by `# runner-model:`.
+- While asks are in flight, the live slot count stays as it is. A new `num_workers` is stored as `pending_workers` and applied only after those asks finish. Then the runner restarts 11434 once with the matching slot count and reloads the model.
+- The runner does not kill in-flight asks just because the worker count changed. While `pending_workers` is set, it starts no replacement asks, so the in-flight set can finish. Overload may still kill the newest worker. A spill still reloads the model fully onto the GPU.
+- The gpu lane still forks one more worker at a time until the model spills. A probe that wants to raise `num_workers` waits until in-flight asks finish, then restarts the server once with that many slots.
 - A model that is already spilled is not a safe baseline. The runner reloads it fully onto the GPU, lowering slots and workers until the whole model fits, or it stops admitting jobs of that kind. A load that fails because the GPU is out of memory counts as a spill.
 - `# runner-role: load` is ignored. Worker jobs may still say `# runner-role: worker` and `# runner-model:`.
 - Every request a worker job sends should include a `keep_alive`, for example `"2m"`, so active work keeps the model loaded.
@@ -249,7 +252,7 @@ The runner works best for repeatable, batchable background work split into many 
   - Short jobs also let runner reloads swap in at natural idle gaps, and they keep retries after an out-of-memory error or exit 75 cheap.
 - **Prefer gpu-lane work with high graphics-card compute use relative to its graphics memory.** The runner probes when card use is low. When a job holds much graphics memory but waits on the processor or the disk, the card looks idle, and the runner probes for a worker that the memory cannot carry.
 - **Keep memory use consistent within a kind.** A kind's `num_workers` fits its typical job. Mixing light and heavy jobs under one kind tag lets a heavy job overload a count learned from light ones. Put settings that change memory use into the kind tag, for example `vision:p4` versus `vision:p8`. Do not reuse a kind tag for unrelated one-off jobs.
-- **Submit shared-model work as parallel worker jobs.** The Ollama runner loads the model and keeps slots equal to `num_workers` (see [Ollama runner](#ollama-runner)).
+- **Submit shared-model work as parallel worker jobs.** The Ollama runner loads the model and, after in-flight asks finish, keeps slots equal to `num_workers` (see [Ollama runner](#ollama-runner)).
 - **Make jobs safe to retry.** A retried or resubmitted job should skip units it already finished, and it should write outputs without corrupting partial work. Jobs run again in these cases:
   - On overload, the runner kills and requeues the newest worker.
   - The runner requeues a job that crashes with an out-of-memory error. Each job gets at most 3 requeues.

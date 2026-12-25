@@ -1,4 +1,8 @@
-# Hidden lane-based job runner v6.1.2.
+# Hidden lane-based job runner v6.1.3.
+# v6.1.3: DEFER SLOT CHANGES WHILE ASKS ARE IN FLIGHT. While Ollama asks of a kind are running, the live 11434 slot
+#    count stays as it is. A new num_workers is stored as pending_workers and applied only after those asks finish.
+#    Then 11434 is restarted once with the matching slot count. In-flight asks are not killed just because the
+#    worker count changed. A spill still reloads the model fully onto the GPU.
 # v6.1.2: LOAD OOM IS A SPILL. If 11434 cannot load the model at the current slot count because the GPU is out of memory,
 #    the Ollama runner treats that as a spill and binary-searches down until the model is fully on the GPU, or stops admitting.
 # v6.1.1: LIVE SLOT COUNT. live_slots reads llama-server -np, then the runner's own ollama-serve.log. It does not read the
@@ -170,9 +174,10 @@
 # v3 features kept:
 #  * cancel: create jobs\cancel\<job name> (with or without extension). A running job gets its whole process tree killed
 #    (taskkill /T /F, hidden); a job still waiting in inbox is skipped. The cancel file is consumed.
-#  * self-reload: drop %RUNNER_HOME%\job_runner_next.py. The runner stops starting new jobs, waits until EVERY lane is idle,
-#    compiles it, installs it as job_runner.py (old copy kept as job_runner_prev.py), starts it hidden with --handoff and exits once the new
-#    one holds the lock. Jobs still in inbox are picked up by the new runner.
+#  * self-reload: drop %RUNNER_HOME%\job_runner_next.py. The runner stops starting new jobs, waits until gpu and resolve
+#    lanes are idle so in-flight asks can finish writing, compiles it, installs it as job_runner.py (old copy kept as
+#    job_runner_prev.py), starts it hidden with --handoff and exits once the new one holds the lock. A cpu-lane feeder
+#    may keep running. Jobs still in inbox are picked up by the new runner.
 import os,sys,time,shutil,subprocess,traceback,re,py_compile,threading,json,urllib.request,datetime,hmac,hashlib
 IS_NT=(os.name=="nt")
 if IS_NT: import ctypes
@@ -198,7 +203,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v6.1.2"
+VER="v6.1.3"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -820,6 +825,29 @@ def ollama_requeue_running(kind,why):
     for name,_g in gpu_running(kind):
         with STATE: KILLREQ[name]=why
         job_log_line(name,"RUNNER OLLAMA: %s; this job is requeued after the server restart"%why)
+def ollama_asks_in_flight(kind):
+    """True when Ollama asks of <kind> are still running."""
+    return bool(gpu_running(kind))
+def ollama_pending_workers(kind):
+    with CTRL:
+        p=kstate(kind).get("pending_workers")
+    try: return max(1,int(p)) if p not in (None,"") else None
+    except Exception: return None
+def ollama_set_pending(kind,want,now=None):
+    """Remember <want> and leave live slots and num_workers alone while asks run."""
+    want=max(1,int(want)); now=time.time() if now is None else now
+    with CTRL:
+        k=kstate(kind); old=k["num_workers"]; prev=k.get("pending_workers")
+        k["pending_workers"]=want
+        save_wstate()
+    if prev!=want:
+        rlog("OLLAMA DEFER kind=%s: live slots stay; pending num_workers %s -> %d after in-flight asks finish (now %d) lane=gpu"%(kind,old if prev in (None,"") else prev,want,old))
+    return want
+def ollama_clear_pending(kind):
+    with CTRL:
+        k=kstate(kind)
+        if "pending_workers" in k:
+            k.pop("pending_workers",None); save_wstate()
 def ollama_apply_fit(kind,model,want,now=None):
     """Keep 11434 slots equal to <want> and the model fully on the GPU. Lowers num_workers when the model spills.
     Returns (ok, fitted, message). Never raises."""
@@ -859,48 +887,100 @@ def ollama_apply_fit(kind,model,want,now=None):
         return False,want,msg
     finally:
         OLLAMA_HOLD["on"]=False; OLLAMA_HOLD["why"]=""
-def ollama_prepare_admit(name,src,kind,ol,now=None):
-    """Before an Ollama job starts: slots == num_workers and the model fully on the GPU, or refuse."""
-    if not job_uses_ollama(kind,ol): return True,""
-    if OLLAMA_HOLD["on"]: return False,"Ollama server is restarting (%s)"%OLLAMA_HOLD["why"]
-    model=ollama_model_for(src,kind)
-    if not model: return False,"Ollama job %s names no model"%name
-    with CTRL: want=kstate(kind)["num_workers"]
-    have=OL.live_slots() if OL.port_up() else None
-    ready=have==want and OL.model_fully_on_gpu(model)
-    if ready: return True,"slots %d; %s fully on GPU"%(want,model)
-    if gpu_running(kind) and have!=want:
-        ollama_requeue_running(kind,"slot count %s != num_workers %d"%(have,want))
-    ok,fitted,msg=ollama_apply_fit(kind,model,want,now)
-    if not ok: return False,msg
-    return True,msg
-def ollama_after_count_change(kind,now=None):
-    """When an Ollama kind's num_workers changes, restart 11434 with that slot count before more requests."""
-    if not str(kind or "").startswith("vision") and not any(g.get("ollama") for _,g in gpu_running(kind)):
-        queued=False
-        try:
-            for f in os.listdir(INBOX):
-                if f.lower().endswith((".py",".ps1")) and job_kind_cached(os.path.join(INBOX,f))[0]==kind and job_kind_cached(os.path.join(INBOX,f))[2]:
-                    queued=True; break
-        except Exception: pass
-        if not queued: return
+def ollama_model_for_kind(kind):
     model=None
     for name,g in gpu_running(kind):
         src=os.path.join(RUNNING,name)
         model=ollama_model_for(src,kind) or model
         if model: break
-    if not model:
-        try:
-            for f in os.listdir(INBOX):
-                p=os.path.join(INBOX,f)
-                if job_kind_cached(p)[0]==kind:
-                    model=ollama_model_for(p,kind)
-                    if model: break
-        except Exception: pass
-    if not model: return
+    if model: return model
+    try:
+        for f in os.listdir(INBOX):
+            p=os.path.join(INBOX,f)
+            if job_kind_cached(p)[0]==kind:
+                model=ollama_model_for(p,kind)
+                if model: break
+    except Exception: pass
+    return model
+def ollama_kind_uses_server(kind):
+    """True when this kind has running or queued jobs that use the runner's Ollama."""
+    if any(g.get("ollama") for _,g in gpu_running(kind)): return True
+    try:
+        for f in os.listdir(INBOX):
+            p=os.path.join(INBOX,f)
+            if f.lower().endswith((".py",".ps1")) and job_kind_cached(p)[0]==kind and job_kind_cached(p)[2]:
+                return True
+    except Exception: pass
+    return False
+def ollama_apply_pending(kind,now=None):
+    """After in-flight asks finish, apply pending num_workers and restart 11434 once."""
+    now=time.time() if now is None else now
+    pending=ollama_pending_workers(kind)
+    if pending is None: return True,""
+    if ollama_asks_in_flight(kind):
+        have=OL.live_slots() if OL.port_up() else None
+        return False,"live slots stay %s until in-flight asks finish; then num_workers becomes %d"%(have,pending)
+    with CTRL:
+        k=kstate(kind); old=k["num_workers"]; k["num_workers"]=max(1,min(kmax(kind),pending)); k.pop("pending_workers",None)
+        if k["num_workers"]>old:
+            k["probing"]=True; k["probe_until"]=now+PROBE_WINDOW_S
+        save_wstate(); want=k["num_workers"]
+    if want!=old:
+        rlog("OLLAMA APPLY kind=%s: num_workers %d -> %d after in-flight asks finished lane=gpu"%(kind,old,want))
+    model=ollama_model_for_kind(kind)
+    if not model: return True,""
+    ok,fitted,msg=ollama_apply_fit(kind,model,want,now)
+    return ok,msg
+def ollama_prepare_admit(name,src,kind,ol,now=None):
+    """Before an Ollama job starts: slots == num_workers and the model fully on the GPU, or refuse.
+    While asks are in flight, leave the live slot count alone and do not kill those asks."""
+    if not job_uses_ollama(kind,ol): return True,""
+    if OLLAMA_HOLD["on"]: return False,"Ollama server is restarting (%s)"%OLLAMA_HOLD["why"]
+    model=ollama_model_for(src,kind)
+    if not model: return False,"Ollama job %s names no model"%name
+    pending=ollama_pending_workers(kind)
+    if pending is not None:
+        ok,msg=ollama_apply_pending(kind,now)
+        if not ok: return False,msg
     with CTRL: want=kstate(kind)["num_workers"]
-    ollama_requeue_running(kind,"num_workers changed to %d; restarting Ollama with matching slots"%want)
+    have=OL.live_slots() if OL.port_up() else None
+    ready=have==want and OL.model_fully_on_gpu(model)
+    if ready: return True,"slots %d; %s fully on GPU"%(want,model)
+    if ollama_asks_in_flight(kind):
+        if have!=want: ollama_set_pending(kind,want,now)
+        return False,"waiting; live slots stay %s until in-flight asks finish"%have
+    ok,fitted,msg=ollama_apply_fit(kind,model,want,now)
+    if not ok: return False,msg
+    return True,msg
+def ollama_after_count_change(kind,now=None):
+    """When an Ollama kind's worker count changes, leave live slots alone while asks run.
+    Apply the new count and restart 11434 once after those asks finish. Never kill asks just
+    because the worker count changed."""
+    if not ollama_kind_uses_server(kind): return
+    with CTRL: want=int(kstate(kind).get("pending_workers") or kstate(kind)["num_workers"])
+    if ollama_asks_in_flight(kind):
+        ollama_set_pending(kind,want,now)
+        have=OL.live_slots() if OL.port_up() else None
+        if have:
+            with CTRL:
+                k=kstate(kind); k["num_workers"]=max(1,int(have)); save_wstate()
+        return
+    ollama_apply_pending(kind,now)
+    with CTRL: want=kstate(kind)["num_workers"]
+    model=ollama_model_for_kind(kind)
+    if not model: return
+    have=OL.live_slots() if OL.port_up() else None
+    if have==want and OL.model_fully_on_gpu(model): return
     ollama_apply_fit(kind,model,want,now)
+def ollama_apply_pending_idle(now=None):
+    """Apply any deferred Ollama worker counts whose asks have finished."""
+    now=time.time() if now is None else now
+    kinds=[]
+    with CTRL:
+        kinds=[kd for kd,k in WS["kinds"].items() if isinstance(k,dict) and k.get("pending_workers") not in (None,"")]
+    for kind in kinds:
+        if ollama_asks_in_flight(kind): continue
+        ollama_apply_pending(kind,now)
 def ollama_spills():
     """Models on either Ollama whose size_vram < size (part of the model is on the CPU). Read only."""
     out=set()
@@ -962,6 +1042,7 @@ def probe_ok(kind,k,n,now):
     if k["num_workers"]>=kmax(kind): return False,("an unknown kind runs one job at a time" if kind=="unknown" else "at the ceiling of %d workers"%kmax(kind))
     if k.get("locked") and k["num_workers"]>=int(k.get("locked_workers") or k["num_workers"]): return False,"ceiling locked at %d since %s%s"%(k["num_workers"],time.strftime("%H:%M:%S",time.localtime(float(k.get("locked_at") or 0))),
         lock_wait_note(k))
+    if k.get("pending_workers") not in (None,""): return False,"waiting to apply pending num_workers %s after in-flight asks finish"%k.get("pending_workers")
     if k.get("probing"): return False,"probe window open for %.0fs more"%max(0.0,float(k.get("probe_until") or 0)-now)
     lp_=float(k.get("last_probe_at") or 0)
     if lp_ and now-lp_<PROBE_COOLDOWN_S: return False,"next probe in %.0fs (fixed cooldown %gs)"%(PROBE_COOLDOWN_S-(now-lp_),PROBE_COOLDOWN_S)
@@ -991,17 +1072,24 @@ def trim_tick(now=None):
         with CTRL:
             k=kstate(kind); nw=k["num_workers"]
             if nw<=1 or len(gpu_running(kind))!=nw: return None
+            if k.get("pending_workers") not in (None,""): return None
             if k.get("probing") and now<float(k.get("probe_until") or 0): return None
             if k.get("trim_locked"): return None
             if now-CHANGED.get(kind,0.0)<SAT_WINDOW_S or now-SAT_FROM.get(kind,0.0)<SAT_WINDOW_S: return None
             if overload_now(): return None
             u,c,full=sat_avg(kind,now)
             if not full or c<max(UTIL_MIN_SAMPLES,int(SAT_WINDOW_S/SAMPLE_S/2)) or u is None or u<SAT_UTIL: return None
-            k["num_workers"]=nw-1; k["trimmed_from"]=nw; k["trimmed_at"]=now; SAT_FROM[kind]=now
-            save_wstate()
-            logs.append("GPU SATURATION TRIM kind=%s: GPU use %.0f%% over %gs (>= %g%%) with %d workers; num_workers %d -> %d, no job killed: the next worker that ends is not replaced lane=gpu"%(kind,u,SAT_WINDOW_S,SAT_UTIL,nw,nw,nw-1))
+            if ollama_kind_uses_server(kind) and ollama_asks_in_flight(kind):
+                k["pending_workers"]=nw-1; k["trimmed_from"]=nw; k["trimmed_at"]=now; SAT_FROM[kind]=now
+                save_wstate()
+                logs.append("GPU SATURATION TRIM kind=%s: GPU use %.0f%% over %gs (>= %g%%) with %d workers; pending num_workers %d -> %d after in-flight asks finish, live slots stay, no job killed lane=gpu"%(kind,u,SAT_WINDOW_S,SAT_UTIL,nw,nw,nw-1))
+            else:
+                k["num_workers"]=nw-1; k["trimmed_from"]=nw; k["trimmed_at"]=now; SAT_FROM[kind]=now
+                save_wstate()
+                logs.append("GPU SATURATION TRIM kind=%s: GPU use %.0f%% over %gs (>= %g%%) with %d workers; num_workers %d -> %d, no job killed: the next worker that ends is not replaced lane=gpu"%(kind,u,SAT_WINDOW_S,SAT_UTIL,nw,nw,nw-1))
         for l in logs: rlog(l)
-        ollama_after_count_change(kind,now)
+        if not (ollama_kind_uses_server(kind) and ollama_asks_in_flight(kind)):
+            ollama_after_count_change(kind,now)
         return kind
     except Exception as e:
         try: rlog("gpu saturation trim failed: %s"%type(e).__name__)
@@ -1142,6 +1230,12 @@ def gpu_admit(name,src,lp,vram,goose,now=None):
     info=(kind,ksrc,ol); tag="kind=%s(%s)"%(kind,ksrc)
     now=time.time() if now is None else now
     probe_tick(now); unlock_tick(now)
+    if job_uses_ollama(kind,ol) and not ollama_asks_in_flight(kind):
+        ollama_apply_pending(kind,now)
+    pending=ollama_pending_workers(kind) if job_uses_ollama(kind,ol) else None
+    if pending is not None and ollama_asks_in_flight(kind):
+        have=OL.live_slots() if OL.port_up() else None
+        return False,"ollama","kind=%s(%s): waiting; live slots stay %s until in-flight asks finish, then num_workers becomes %d"%(kind,ksrc,have,pending),info
     with CTRL:
         act=active_kind()
         if act is not None and act!=kind: return False,"kind","%s: waiting; gpu kind %s is active (one gpu kind at a time)"%(tag,act),info
@@ -1154,6 +1248,10 @@ def gpu_admit(name,src,lp,vram,goose,now=None):
         else:
             ok,why=probe_ok(kind,k,n,now)
             if not ok: return False,"full","%s: %d of num_workers %d running; no probe: %s"%(tag,n,k["num_workers"],why),info
+            if (job_uses_ollama(kind,ol) or ollama_kind_uses_server(kind)) and n>0:
+                k["pending_workers"]=k["num_workers"]+1; k["last_probe_at"]=now
+                save_wstate()
+                return False,"ollama","%s: waiting; live slots stay %s until in-flight asks finish, then num_workers becomes %d"%(tag,OL.live_slots() if OL.port_up() else k["num_workers"],k["pending_workers"]),info
             k["num_workers"]+=1; k["probing"]=True; k["probe_until"]=now+PROBE_WINDOW_S; k["last_probe_at"]=now
             extra=""
             tf=k.get("trimmed_from")
@@ -1200,7 +1298,12 @@ def overload(status,msg,now=None,kind=None,gone=None):
             with STATE: KILLREQ[victim]="overload %s, newest of %d running %s workers"%(status,len(run),kind)
         else: left=len(run)
         floor=(victim is None and not gone) or (gone and left==0)
-        k["num_workers"]=max(1,min(old,left))
+        new_want=max(1,min(old,left))
+        with STATE: ollama_busy=any(g.get("kind")==kind and g.get("ollama") for g in GJ.values())
+        if ollama_busy:
+            k["pending_workers"]=new_want
+        else:
+            k["num_workers"]=new_want
         k["probing"]=False; k["probe_until"]=0.0
         if not k.get("locked"):
             smp=gpu_sample(); k["locked"]=True; k["locked_at"]=now; k.pop("idle_since",None); k.pop("shared_ok_since",None)
@@ -1208,13 +1311,13 @@ def overload(status,msg,now=None,kind=None,gone=None):
             k["locked_free_vram_mb"]=(float(smp["free"]) if smp else None)
             if smp is None: k["locked_free_pending"]=True
             else: k.pop("locked_free_pending",None)
-        k["locked_workers"]=k["num_workers"]
+        k["locked_workers"]=int(k.get("pending_workers") or k["num_workers"])
         clear_trim(k)
         lk=k.get("locked_free_vram_mb")
         if victim or gone:
             CHANGED[kind]=now; SIG["settle_until"]=now+SETTLE_S; SIG["swap_since"]=None; SIG["shared_since"]=None
         save_wstate()
-        new=k["num_workers"]
+        new=int(k.get("pending_workers") or k["num_workers"])
         warn=floor and now-FLOORLOG.get(kind,-1e18)>=FLOOR_WARN_S
         if warn: FLOORLOG[kind]=now
         count_changed=(new!=old)
@@ -1335,7 +1438,7 @@ def gpu_tick(now=None):
     now=time.time() if now is None else now
     with STATE: names=sorted(GJ.keys()); lanes=dict(RUN)
     if not names:
-        SIG.update(swap_since=None,shared_since=None,shared_mb=0.0,shared_per={},ol_new=None); probe_tick(now); unlock_tick(now); return None
+        SIG.update(swap_since=None,shared_since=None,shared_mb=0.0,shared_per={},ol_new=None); ollama_apply_pending_idle(now); probe_tick(now); unlock_tick(now); return None
     if OLLAMA_HOLD["on"] and OLLAMA_HOLD.get("why") and "restarting" not in str(OLLAMA_HOLD.get("why")):
         kind=active_kind(); model=None
         if kind:
@@ -1431,6 +1534,7 @@ def gpu_tick(now=None):
             for k in names: flag(k,lanes.get(k,"gpu"),ev[0],ev[1])
         victim=overload(ev[0],ev[1],now)
     if not ev: trim_tick(now)
+    ollama_apply_pending_idle(now)
     probe_tick(now); unlock_tick(now)
     return victim
 def gpu_monitor():
@@ -1646,7 +1750,7 @@ while True:
             with STATE: r=dict(RUN)
             rlog("heartbeat"+((" (running %s)"%", ".join("%s [%s]"%(k,v) for k,v in r.items())) if r else "")); last_hb=now
         if os.path.exists(NEXT):
-            with STATE: busy=bool(RUN)
+            with STATE: busy=any(v!="cpu" for v in RUN.values())
             if not busy: try_reload()
         else: schedule()
     except SystemExit: raise
