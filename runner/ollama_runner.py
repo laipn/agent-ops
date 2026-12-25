@@ -15,7 +15,7 @@ GENERATE = HOST.rstrip("/") + "/api/generate"
 EXE = os.environ.get("RUNNER_OLLAMA_EXE") or os.path.join(
     os.path.expanduser("~"), "AppData", "Local", "Programs", "Ollama", "ollama.exe")
 SERVER_LOG = os.environ.get("RUNNER_OLLAMA_SERVER_LOG") or os.path.join(
-    os.path.expanduser("~"), "AppData", "Local", "Ollama", "server.log")
+    os.path.dirname(os.path.abspath(__file__)), "ollama-serve.log")
 NUM_CTX = int(float(os.environ.get("RUNNER_OLLAMA_NUM_CTX") or 4096))
 KEEP = os.environ.get("RUNNER_OLLAMA_KEEP_ALIVE") or "2m"
 SPILL_BYTES = 256 * 1048576.0
@@ -125,8 +125,37 @@ def vision_serve_pid():
     return _listen_pid(11434)
 
 
+def _slots_from_log(path):
+    """Last OLLAMA_NUM_PARALLEL in <path>, or None. Reads only the tail."""
+    if not path or not os.path.exists(path):
+        return None
+    last = None
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 65536), os.SEEK_SET)
+            text = fh.read().decode("utf-8", "replace")
+        for line in text.splitlines():
+            if "OLLAMA_NUM_PARALLEL:" not in line:
+                continue
+            tail = line.split("OLLAMA_NUM_PARALLEL:", 1)[1]
+            num = []
+            for ch in tail:
+                if ch.isdigit():
+                    num.append(ch)
+                elif num:
+                    break
+            if num:
+                last = int("".join(num))
+    except Exception:
+        return last
+    return last
+
+
 def live_slots():
-    """Slot count of the running 11434 server, from llama-server -np, else None."""
+    """Slot count of the running 11434 server, from llama-server -np, else the
+    runner's own serve log, else the count this process last started."""
     if fake_enabled():
         return STATE.get("slots")
     pid = vision_serve_pid()
@@ -142,25 +171,10 @@ def live_slots():
                 return int(parts[parts.index("-np") + 1])
             except ValueError:
                 return None
-    if os.path.exists(SERVER_LOG):
-        last = None
-        try:
-            with open(SERVER_LOG, encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    if "OLLAMA_NUM_PARALLEL:" in line:
-                        tail = line.split("OLLAMA_NUM_PARALLEL:", 1)[1]
-                        num = []
-                        for ch in tail:
-                            if ch.isdigit():
-                                num.append(ch)
-                            elif num:
-                                break
-                        if num:
-                            last = int("".join(num))
-        except Exception:
-            return last
-        return last
-    return None
+    logged = _slots_from_log(SERVER_LOG)
+    if logged is not None:
+        return logged
+    return STATE.get("slots")
 
 
 def _kill_pid(pid):
@@ -221,6 +235,7 @@ def start_vision_server(slots, log_path=None):
         logf = opened
     subprocess.Popen([EXE, "serve"], env=env, creationflags=CNW, close_fds=True,
                      stdin=subprocess.DEVNULL, stdout=logf, stderr=logf)
+    STATE["slots"] = slots
     for _ in range(40):
         if port_up():
             if opened:

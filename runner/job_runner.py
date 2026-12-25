@@ -1,4 +1,6 @@
-# Hidden lane-based job runner v6.1.0.
+# Hidden lane-based job runner v6.1.1.
+# v6.1.1: LIVE SLOT COUNT. live_slots reads llama-server -np, then the runner's own ollama-serve.log. It does not read the
+#    stale default Ollama server.log, which still named an old parallel count and made every 11434 restart look like a mismatch.
 # v6.1.0: OLLAMA JOB RUNNER. Gpu jobs that use the runner's Ollama (port 11434) no longer need a separate load job.
 #    The runner starts that server itself, loads the named model, and keeps OLLAMA_NUM_PARALLEL equal to the kind's
 #    num_workers. When num_workers changes, it restarts 11434 with the matching slot count and reloads the model
@@ -194,7 +196,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v6.1.0"
+VER="v6.1.1"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")

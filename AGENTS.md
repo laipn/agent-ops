@@ -71,7 +71,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics-card workers and model jobs
 
-The runner (`runner/job_runner.py`, v6.1.0) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload. Ollama jobs on port 11434 also go through `runner/ollama_runner.py`, which keeps the server's parallel slot count equal to that worker count.
+The runner (`runner/job_runner.py`, v6.1.1) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload. Ollama jobs on port 11434 also go through `runner/ollama_runner.py`, which keeps the server's parallel slot count equal to that worker count.
 
 This pattern is additive increase, multiplicative decrease (AIMD), as in network congestion control. Here the decrease goes straight to the count of jobs still running, instead of halving.
 

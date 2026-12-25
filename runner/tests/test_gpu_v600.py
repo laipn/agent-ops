@@ -1,4 +1,4 @@
-"""Tests for runner v6.1.0: the per-kind adaptive num_workers loop of the gpu lane.
+"""Tests for runner v6.1.1: the per-kind adaptive num_workers loop of the gpu lane.
 
   python -m pytest runner/tests            # or: python runner/tests/test_gpu_v600.py
 
@@ -64,7 +64,7 @@ def teardown_module(module=None):
 # ---- defaults and the start ----
 def test_version_and_defaults():
     m = load()
-    assert m.VER == "v6.1.0"
+    assert m.VER == "v6.1.1"
     assert m.LANE_LIMITS["resolve"] == 1
     assert m.LANE_LIMITS["cpu"] == (os.cpu_count() or 1)
     assert (m.SAT_UTIL, m.SAT_WINDOW_S) == (99.0, 60.0)
@@ -738,7 +738,7 @@ def test_e2e_one_kind_at_a_time_and_state_file():
     lines = txt.splitlines()
     starts = [re.search(r" start (\S+) \(timeout", l).group(1) for l in lines if re.search(r" start \S+ \(timeout", l)]
     assert starts == ["d1.py", "d2.py", "x1.py"], starts
-    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.0" in txt
+    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.1" in txt
     st = json.load(open(os.path.join(home, "gpu_workers.json")))
     assert st["kinds"]["other:dry"]["num_workers"] == 1 and st["kinds"]["other:alt"]["num_workers"] == 1
 
@@ -830,6 +830,18 @@ def test_slot_count_follows_worker_count_after_overload():
     assert v == "c.py"
     assert m.kstate(kind)["num_workers"] == 2
     assert m.OL.live_slots() == 2
+
+def test_slots_from_log_reads_tail_not_an_old_default():
+    m = load()
+    path = os.path.join(m.home, "ollama-serve.log")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("OLLAMA_NUM_PARALLEL:18\n" + ("x" * 70000) + "\nOLLAMA_NUM_PARALLEL:64\n")
+    assert m.OL._slots_from_log(path) == 64
+    stale = os.path.join(m.home, "stale-server.log")
+    with open(stale, "w", encoding="utf-8") as f:
+        f.write("OLLAMA_NUM_PARALLEL:18\n")
+    assert m.OL._slots_from_log(stale) == 18
+    assert os.path.basename(m.OL.SERVER_LOG) == "ollama-serve.log"
 
 if __name__ == "__main__":
     fails = 0; names = [n for n in sorted(globals()) if n.startswith("test_")]
