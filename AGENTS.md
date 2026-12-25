@@ -65,13 +65,13 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics card and exports
 
-- The runner decides by trying how many gpu-lane jobs run at once, as [Graphics-card workers and model jobs](#graphics-card-workers-and-model-jobs) explains. A load job followed by parallel worker jobs is the intended pattern for model work.
+- The runner decides by trying how many gpu-lane jobs run at once, as [Graphics-card workers and model jobs](#graphics-card-workers-and-model-jobs) explains. Ollama model work uses the Ollama runner: it loads the model and keeps parallel slots equal to the worker count.
 - Run one Resolve export at a time. The runner allows one resolve-lane job at a time, which covers Resolve exports.
 - Never change a Resolve project or timeline while Resolve is exporting.
 
 ## Graphics-card workers and model jobs
 
-The runner (`runner/job_runner.py`, v6.0.5) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
+The runner (`runner/job_runner.py`, v6.1.0) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload. Ollama jobs on port 11434 also go through `runner/ollama_runner.py`, which keeps the server's parallel slot count equal to that worker count.
 
 This pattern is additive increase, multiplicative decrease (AIMD), as in network congestion control. Here the decrease goes straight to the count of jobs still running, instead of halving.
 
@@ -79,15 +79,15 @@ This pattern is additive increase, multiplicative decrease (AIMD), as in network
 
 - The resolve lane runs one job at a time, and the cpu lane runs as many jobs at once as the machine has CPUs. The runner reads that count with `os.cpu_count()` at startup, and uses 1 when the count cannot be read.
 - A job with no `# runner-lane:` line is exclusive. It starts only when every lane is idle, and no other job starts while it runs. An unknown lane name is treated the same way.
-- Gpu-lane jobs of one kind run in parallel up to that kind's `num_workers`. The ceiling is 32 (`RUNNER_GPU_MAX_WORKERS`), or `RUNNER_GPU_MAX` when that is set to a positive number. The runner still adds one worker at a time and stops when the card is full or out of memory. 32 is the most it may reach, not a target.
+- Gpu-lane jobs of one kind run in parallel up to that kind's `num_workers`. The ceiling is 64 (`RUNNER_GPU_MAX_WORKERS`), or `RUNNER_GPU_MAX` when that is set to a positive number. The runner still adds one worker at a time and stops when the card is full or out of memory. 64 is the most it may reach, not a target.
 
 ### A job's kind
 
 A gpu-lane job's kind comes from `# runner-kind: <kind>` in its first 30 lines. Without that tag, the runner infers the kind from the script when exactly one known kind matches. Otherwise the kind is `unknown`. Unknown jobs run one at a time and never probe, as they did before v6.0.0.
 
-Since v5.6.2, a job with `# runner-role: load` or `# runner-role: worker` in its first 30 lines is keyed as `<kind>:<role>`. A load job and the worker jobs that share its kind tag therefore keep separate worker counts.
+Since v6.1.0, `# runner-role: load` is ignored. The Ollama runner loads the model. A job with `# runner-role: worker` is still keyed as `<kind>:worker`.
 
-Since v5.6.2, the kind key also includes the model, as `<kind tag>[:<role>]@<model12>`:
+Since v5.6.2, the kind key also includes the model, as `<kind tag>[:worker]@<model12>`:
 
 - For an Ollama job, the model name comes from `# runner-model: <ollama model name>` in the first 30 lines. Without that tag, the runner takes the model name from a `"model": "..."` literal in the script when there is exactly one.
 - The runner reads that model's digest from Ollama `GET /api/tags`, which works without loading the model, and `model12` is the first 12 hex characters of the digest. When Ollama is unreachable or the model is not listed, `model12` is the model name instead, and the runner logs that.
@@ -124,7 +124,7 @@ The file also counts, under `requeues`, how often the runner requeued each job. 
   - `num_workers` is below the ceiling, and no probe window is open.
   - At least 30s (`RUNNER_PROBE_COOLDOWN_S`) have passed since the kind's last probe.
   - No job of the kind started or was killed in the last 20s (`RUNNER_GPU_UTIL_WINDOW_S`).
-  - Average graphics-card use over those 20s, from at least 4 samples, is below 85% (`RUNNER_GPU_UTIL_FULL`). A single low sample does not count as room.
+  - Average graphics-card use over those 20s, from at least 4 samples, is below 99% (`RUNNER_GPU_UTIL_FULL`). A single low sample does not count as room.
   - No overload signal shows.
 - A probe opens a 60s probe window (`RUNNER_PROBE_WINDOW_S`).
 - When the window closes with no overload, the kind keeps the higher count.
@@ -134,7 +134,7 @@ The file also counts, under `requeues`, how often the runner requeued each job. 
 - **Graphics memory spill.** The process trees of running gpu-lane jobs hold more than 512 megabytes (MB) of shared graphics memory (`RUNNER_SHARED_SPILL_MB`) for 16s (`RUNNER_SHARED_SPILL_S`). Shared graphics memory is system memory (DRAM) that the card borrows when its own memory is full.
   - On Windows, the runner reads the `GPU Process Memory\Shared Usage` counter without opening a window. Without the counter, or on other systems, the runner skips this check.
   - A value of 0 turns the check off.
-- **Ollama spill.** A model on the runner's Ollama (port 11434) newly shows `size_vram` below `size` in `GET /api/ps`. The spill counts once, when it appears, because killing workers does not move a loaded model back onto the card. A model already spilled when the kind's batch started does not count. Port 11435 belongs to the other local model server, and a spill there never counts.
+- **Ollama spill.** A model on the runner's Ollama (port 11434) shows `size_vram` below `size` in `GET /api/ps`. An already-spilled model counts. The Ollama runner restarts 11434, reloads the model fully onto the GPU, and lowers slots and `num_workers` until it fits. If even one slot still spills, it stops admitting jobs of that kind. Port 11435 belongs to the other local model server, and a spill there never counts.
 - **Swapping.** System memory use stays at 99% or more for 16s.
 - **Out of memory.** A running gpu-lane job prints out-of-memory text, or a gpu-lane job exits non-zero with out-of-memory text or the `STATUS_NO_MEMORY` exit code.
 
@@ -154,10 +154,10 @@ Since v6.0.2, the runner lowers a kind's `num_workers` by 1, without killing any
   - `num_workers` is above 1, and the running jobs of the kind equal `num_workers`.
   - No probe window is open, and no job of the kind started or was killed in the last 60s.
   - No overload is current, and the kind is not trim-locked at this count.
-- The trim happens when average graphics-card use over the last 60s (`RUNNER_GPU_SAT_WINDOW_S`) is at least 95% (`RUNNER_GPU_SAT_UTIL`). The samples must cover that window.
+- The trim happens when average graphics-card use over the last 60s (`RUNNER_GPU_SAT_WINDOW_S`) is at least 99% (`RUNNER_GPU_SAT_UTIL`). The samples must cover that window.
 - A trim kills nothing. The next worker that ends is not replaced, so the running count falls to the new `num_workers`. The runner records `trimmed_from` and `trimmed_at`, restarts the saturation window, and logs `GPU SATURATION TRIM`. It never trims below 1.
-- At the lower count, the kind stays there while graphics-card use stays at or above 85%. After another full 60s at or above 95%, the runner trims the kind again while `num_workers` is above 1.
-- When graphics-card use drops below 85% and a probe returns `num_workers` to `trimmed_from`, the runner sets a trim lock. The lock stops the kind from stepping down and back up again and again. A kind whose ceiling an overload locked at `trimmed_from` still probes back up to that locked count, never past it.
+- At the lower count, the kind stays there while graphics-card use stays at or above 99%. After another full 60s at or above 99%, the runner trims the kind again while `num_workers` is above 1.
+- When graphics-card use drops below 99% and a probe returns `num_workers` to `trimmed_from`, the runner sets a trim lock. The lock stops the kind from stepping down and back up again and again. A kind whose ceiling an overload locked at `trimmed_from` still probes back up to that locked count, never past it.
 - The trim lock clears on the same rules as a ceiling unlock. It clears after 30m with no running or queued jobs of the kind, or 1h after the trim lock. An overload also clears it, and so does a change of `num_workers` for another reason. The runner logs `GPU TRIM UNLOCK`.
 
 ### Locked ceiling
@@ -176,7 +176,7 @@ Since v6.0.1, an overload locks the ceiling instead of starting a backoff timer.
 - The runner checks for unlocks every 10s (`RUNNER_UNLOCK_CHECK_S`), also while no gpu-lane job runs.
 - With one job of the kind running, the runner never kills. It writes `GPU OVERLOAD AT FLOOR` to `runner.log` and the job log, and it sends an `overload_floor` notification at most once every 600s per kind (`RUNNER_FLOOR_WARN_S`). The job runs to its end. Typical causes are an Ollama model that alone is too large for the card, for example from its `num_ctx` or `OLLAMA_NUM_PARALLEL` setting, and one job that alone fills system memory.
 - Each running job that saw a signal reports it in its completion notification.
-- Since v5.6.5, when a job that uses Ollama starts while a model on port 11434 is already partly on the processor, the runner writes `WARNING (runner): Ollama model already spilled to CPU/RAM when job started: ...` to `runner.log` and the job log and sends a notification, once per job.
+- Since v6.1.0, a job that uses Ollama does not start while the model is partly on the processor. The Ollama runner reloads the model fully onto the GPU first, or it refuses admission.
 
 ```mermaid
 flowchart TD
@@ -184,7 +184,7 @@ flowchart TD
   K -- no --> W[Wait]
   K -- yes --> N{Do fewer than num_workers jobs of the kind run?}
   N -- yes --> S[Start]
-  N -- no --> P{Ceiling unlocked, below the ceiling, cooldown passed, card use under 85%, and no overload?}
+  N -- no --> P{Ceiling unlocked, below the ceiling, cooldown passed, card use under 99%, and no overload?}
   P -- no --> W
   P -- yes --> I[Raise num_workers by 1, open the probe window, and start]
   O[Overload signal] --> C{Do 2 or more jobs of the kind run?}
@@ -201,50 +201,23 @@ flowchart TD
 
 When several jobs use the same loaded Ollama model, Ollama shares that one copy of the model. Each extra Ollama job adds only its own working memory, such as its context and key-value cache.
 
-The runner flags a gpu-lane job as using Ollama when its script mentions `ollama` or port 11434, or when its kind is a vision kind. The flag decides only whether the runner checks for an already-spilled model when the job starts.
+The runner flags a gpu-lane job as using Ollama when its script mentions `ollama` or port 11434, or when its kind is a vision kind. Those jobs use the Ollama runner in `runner/ollama_runner.py`.
 
-### Load jobs and worker jobs
+### Ollama runner
 
-A load job loads the model into Ollama with a `keep_alive` window, for example `"10m"`, and exits 0 right away, within a few seconds. It does not stay running to watch the worker jobs. Ollama keeps the model loaded until the `keep_alive` window passes with no request.
+Since v6.1.0 there is no separate load job. The Ollama runner owns the server on `127.0.0.1:11434`. It never touches Goose on `11435`.
 
-The role tags and exit code 75 are conventions for how jobs are written. The runner applies the role to the kind key, but it does not check that a job follows its role.
+- Before an Ollama job starts, the runner starts or restarts 11434 with `OLLAMA_NUM_PARALLEL` equal to that kind's `num_workers`, then loads the model named by `# runner-model:`.
+- Slot count and `num_workers` stay in lockstep. When the worker count rises or falls, the runner restarts 11434 with the matching slot count and reloads the model before more requests run.
+- The gpu lane still forks one more worker at a time until the model spills. A probe that raises `num_workers` first restarts the server with that many slots.
+- A model that is already spilled is not a safe baseline. The runner reloads it fully onto the GPU, lowering slots and workers until the whole model fits, or it stops admitting jobs of that kind.
+- `# runner-role: load` is ignored. Worker jobs may still say `# runner-role: worker` and `# runner-model:`.
+- Every request a worker job sends should include a `keep_alive`, for example `"2m"`, so active work keeps the model loaded.
+- Exit 75 still means a job held for Goose for 6h did not run. A worker job may still exit 75 if the model is missing after the runner tried to load it.
 
-Exit 75 has two uses: a worker job whose model is missing exits 75, and the runner ends a job held for Goose for 6h (Defer to Goose) with exit code 75 before it starts. Both mean the job didn't run and should be resubmitted. The runner gives exit 75 no special status.
-
-Follow this sequence for model work on Ollama:
-
-1. Submit a load job with `# runner-role: load` in its first 30 lines. It loads the model into Ollama with a `keep_alive` window, for example `"10m"`, and exits 0 right away, within a few seconds. Its own kind key keeps it out of the worker jobs' count.
-2. Once the load job has exited 0, submit the worker jobs with `# runner-role: worker` in their first 30 lines. A worker job can also name the load job in `# runner-after:`, because the load job exits 0 as soon as the model is loaded.
-   - The worker jobs use the model the load job loaded and never load it themselves.
-   - Give each worker job its own kind, or the same kind with its distinct role. Its worker count then stays separate from the load job.
-   - Before each batch, a worker job checks Ollama `GET /api/ps` to see that its model is loaded.
-   - Every request a worker job sends to Ollama includes the same `keep_alive` as the load job, for example `"10m"`. Each request restarts the idle timer, so active work keeps the model loaded.
-   - When the batch finishes, Ollama unloads the model after the `keep_alive` window passes with no request. To free the graphics memory at once, submit a small unload job at the end that sends `keep_alive: 0` for the model.
-3. A worker job that finds its model not loaded exits with code 75 and does nothing else. The runner reports the run as failed, so the skip is never silent.
-4. When worker jobs fail with code 75, run the load job again, then resubmit those worker jobs, so their work is not lost.
-5. Submit the worker jobs together. The runner starts them at the worker kind's stored `num_workers` and probes upward from there.
-
-The load job and the worker jobs have different kind keys, so the load job runs as its own short batch. Once it exits, the worker kind becomes active.
+Submit the worker jobs together. The runner starts them at the kind's stored `num_workers` and probes upward from there.
 
 ### Example jobs
-
-A load job:
-
-```python
-# runner-lane: gpu
-# runner-kind: vision-load
-# runner-role: load
-# runner-model: example-vision:latest
-# runner-rule: <rule> step <n>
-import json, sys, urllib.request
-OLLAMA, MODEL, KEEP = "http://127.0.0.1:11434", "example-vision:latest", "10m"
-
-body = {"model": MODEL, "keep_alive": KEEP}
-req = urllib.request.Request(OLLAMA + "/api/generate", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-urllib.request.urlopen(req, timeout=600).read()   # load only, no prompt
-print("MODEL LOADED", flush=True)
-sys.exit(0)                                       # the model stays loaded for the keep_alive window
-```
 
 A worker job:
 
@@ -255,11 +228,7 @@ A worker job:
 # runner-model: example-vision:latest
 # runner-rule: <rule> step <n>
 import json, sys, urllib.request
-OLLAMA, MODEL, KEEP = "http://127.0.0.1:11434", "example-vision:latest", "10m"
-
-def model_loaded():
-    models = json.loads(urllib.request.urlopen(OLLAMA + "/api/ps", timeout=10).read()).get("models") or []
-    return any(MODEL in (m.get("name"), m.get("model")) for m in models)
+OLLAMA, MODEL, KEEP = "http://127.0.0.1:11434", "example-vision:latest", "2m"
 
 def ask(prompt, image_b64):
     body = {"model": MODEL, "prompt": prompt, "images": [image_b64], "stream": False, "keep_alive": KEEP}
@@ -267,7 +236,6 @@ def ask(prompt, image_b64):
     return json.loads(urllib.request.urlopen(req, timeout=600).read())["response"]
 
 for batch in []:                       # replace with the job's own batches of images
-    if not model_loaded(): sys.exit(75)   # no model: do nothing else, the submitter reloads and resubmits
     for image_b64 in batch:
         print(ask("Describe the image.", image_b64))
 sys.exit(0)
@@ -281,7 +249,7 @@ The runner works best for repeatable, batchable background work split into many 
   - Short jobs also let runner reloads swap in at natural idle gaps, and they keep retries after an out-of-memory error or exit 75 cheap.
 - **Prefer gpu-lane work with high graphics-card compute use relative to its graphics memory.** The runner probes when card use is low. When a job holds much graphics memory but waits on the processor or the disk, the card looks idle, and the runner probes for a worker that the memory cannot carry.
 - **Keep memory use consistent within a kind.** A kind's `num_workers` fits its typical job. Mixing light and heavy jobs under one kind tag lets a heavy job overload a count learned from light ones. Put settings that change memory use into the kind tag, for example `vision:p4` versus `vision:p8`. Do not reuse a kind tag for unrelated one-off jobs.
-- **Split shared-model work into one load job plus many parallel workers.** Use `# runner-role: load` to hold the model's memory once, and `# runner-role: worker` for the batch jobs, so the load job never counts against the workers' count (see [Load jobs and worker jobs](#load-jobs-and-worker-jobs)).
+- **Submit shared-model work as parallel worker jobs.** The Ollama runner loads the model and keeps slots equal to `num_workers` (see [Ollama runner](#ollama-runner)).
 - **Make jobs safe to retry.** A retried or resubmitted job should skip units it already finished, and it should write outputs without corrupting partial work. Jobs run again in these cases:
   - On overload, the runner kills and requeues the newest worker.
   - The runner requeues a job that crashes with an out-of-memory error. Each job gets at most 3 requeues.

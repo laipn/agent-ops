@@ -1,4 +1,15 @@
-# Hidden lane-based job runner v6.0.5.
+# Hidden lane-based job runner v6.1.0.
+# v6.1.0: OLLAMA JOB RUNNER. Gpu jobs that use the runner's Ollama (port 11434) no longer need a separate load job.
+#    The runner starts that server itself, loads the named model, and keeps OLLAMA_NUM_PARALLEL equal to the kind's
+#    num_workers. When num_workers changes, it restarts 11434 with the matching slot count and reloads the model
+#    before more requests run. The existing probe still forks one more worker at a time until the model spills.
+#    A model that is already spilled is not a safe baseline: the runner reloads it fully onto the GPU, lowering
+#    slots and workers until it fits, or it stops admitting jobs of that kind. Goose on 11435 is never touched.
+#    "# runner-role: load" is ignored. Worker jobs keep "# runner-role: worker" only as a kind-key tag.
+# v6.0.8: RAM overload lock triggers at 99% instead of 96%. The 16 s hold stays.
+# v6.0.7: GPU worker ceiling 64. RUNNER_GPU_MAX_WORKERS defaults to 64. GPU use ceiling stays 99%.
+# v6.0.6: GPU USE CEILING 99%. Probe +1 while average GPU use is below RUNNER_GPU_UTIL_FULL (99%).
+#    Passive saturation trim waits until average GPU use is >= RUNNER_GPU_SAT_UTIL (99%).
 # v6.0.5: SHARED-MEMORY LOCK UNLOCK. A ceiling locked by shared GPU memory (the gpu jobs' process trees held more than
 #    RUNNER_SHARED_SPILL_MB (512) MB of shared GPU memory for RUNNER_SHARED_SPILL_S (16) s) unlocks when the running vision jobs
 #    and the processes they started stay at or under that same 512 MB for 16 s. If no vision job is running, the sum is zero.
@@ -13,10 +24,10 @@
 #    computer shows overload (additive increase; the decrease goes straight to the worker count that is still running).
 # v6.0.2: PASSIVE GPU-SATURATION STEP-DOWN. VRAM caps how many workers fit; GPU use decides how many are useful. When a kind runs
 #    num_workers > 1 jobs, none of them in a probe window, nothing of the kind started or was killed in the last RUNNER_GPU_SAT_WINDOW_S
-#    (60 s), and the average GPU use over that window (at least half of its 2 s samples) is >= RUNNER_GPU_SAT_UTIL (95%), the runner
+#    (60 s), and the average GPU use over that window (at least half of its 2 s samples) is >= RUNNER_GPU_SAT_UTIL (99%), the runner
 #    lowers num_workers by 1 without killing anything: the next worker that ends is simply not replaced. It records trimmed_from and
 #    trimmed_at, and starts a fresh window. It never trims below 1.
-#    ANTI-OSCILLATION: when GPU use later drops below RUNNER_GPU_UTIL_FULL (85%) and a probe raises num_workers back to trimmed_from,
+#    ANTI-OSCILLATION: when GPU use later drops below RUNNER_GPU_UTIL_FULL (99%) and a probe raises num_workers back to trimmed_from,
 #    the kind gets trim_locked with trim_locked_at, so it does not trim that count again. The trim lock clears after
 #    RUNNER_UNLOCK_IDLE_S (1800 s) with no running or queued jobs of the kind, RUNNER_UNLOCK_AFTER_S (3600 s) after trim_locked_at, or
 #    when num_workers changes for another reason (an overload, or a probe above trimmed_from).
@@ -24,7 +35,7 @@
 #    may probe back up to locked_workers, never past it. An overload clears trimmed_from and the trim lock.
 # v6.0.1: LOCK THE CEILING replaces the v6.0.0 exponential probe backoff.
 #    STATE: gpu_workers.json beside the runner. Per kind: num_workers (starts at 1, floor 1, ceiling RUNNER_GPU_MAX when set, else
-#    RUNNER_GPU_MAX_WORKERS, default 32), last_probe_at, probing and probe_until, and when the ceiling is locked: locked, locked_at
+#    RUNNER_GPU_MAX_WORKERS, default 64), last_probe_at, probing and probe_until, and when the ceiling is locked: locked, locked_at
 #    and locked_free_vram_mb (live free VRAM in MB when it was locked).
 #    "requeues" counts how often the runner requeued each job. A restart closes any open probe window.
 #    KIND: the key from "# runner-kind:", "# runner-role:" and the model, as since v5.6.2 (notes below). A gpu job without a kind tag
@@ -38,15 +49,14 @@
 #    of these hold: the kind's ceiling is not locked; num_workers is below the ceiling; no probe window is open;
 #    RUNNER_PROBE_COOLDOWN_S (30 s) has passed since the kind's last probe; nothing started or was killed for that kind in the last
 #    RUNNER_GPU_UTIL_WINDOW_S (20 s); the average GPU use over that window, from at least 4 samples, is below RUNNER_GPU_UTIL_FULL
-#    (85%); and no overload signal shows. The probe opens a RUNNER_PROBE_WINDOW_S (60 s) window. A window that closes with no
+#    (99%); and no overload signal shows. The probe opens a RUNNER_PROBE_WINDOW_S (60 s) window. A window that closes with no
 #    overload keeps the higher count.
 #    OVERLOAD SIGNALS: (a) VRAM spill: the gpu jobs' process trees hold more than RUNNER_SHARED_SPILL_MB (512) MB of shared GPU memory
 #    (the Windows counter GPU Process Memory\Shared Usage, read through PDH without a window) for RUNNER_SHARED_SPILL_S (16) s, or a
-#    model on the runner's Ollama (port 11434, GET /api/ps) newly shows size_vram below size; (b) RAM swap: system RAM at 99% or more
+#    model on the runner's Ollama (port 11434, GET /api/ps) shows size_vram below size; (b) RAM swap: system RAM at 99% or more
 #    for 16 s; (c) CUDA OOM: out-of-memory text in a running gpu job's output, or a gpu job that exits non-zero with out-of-memory
-#    text or STATUS_NO_MEMORY. A spill on port 11435 (Goose) is not a signal. An Ollama spill counts once, when it appears, because
-#    killing workers does not move a loaded model back to the card. A model already spilled when the kind's batch started does not
-#    count; the v5.6.5 start warning for it stays.
+#    text or STATUS_NO_MEMORY. A spill on port 11435 (Goose) is not a signal. An Ollama spill, including one already present when
+#    the batch started, makes the Ollama runner restart 11434 with fewer slots until the model is fully on the GPU, or stop admitting.
 #    KILL NEWEST: on a signal while 2 or more jobs of the active kind run, the runner kills the newest one's process tree, requeues it
 #    at the front of the inbox, and sets num_workers to the count still running. For RUNNER_OVERLOAD_SETTLE_S (20 s) after a kill it
 #    ignores new signals so memory can settle; a signal that persists after that kills the next newest job. A job that crashed with an
@@ -70,11 +80,12 @@
 #    blame bumps and their fade, KIND SUSPECT, the GPU/CPU busy gate, the 10 min starvation bound, and gpu_kind_stats.json (left on
 #    disk, no longer read).
 #    KEPT: lanes, hidden execution, cancel files, chains, locks, the Goose hold and preempt, notify, rule tags, local config, self-reload.
-# v5.6.2 notes kept: ROLE TAG "# runner-role: load" or "worker" keys a job as "<kind>:<role>"; any other value is ignored and logged.
-#    MODEL IN THE KEY: "<kind tag>[:<role>]@<model12>". model12 is the first 12 hex of the Ollama model digest (GET /api/tags, read only)
+# v5.6.2 notes kept: ROLE TAG "# runner-role: worker" keys a job as "<kind>:worker"; "load" is ignored (the Ollama runner loads the
+#    model). Any other value is ignored and logged.
+#    MODEL IN THE KEY: "<kind tag>[:worker]@<model12>". model12 is the first 12 hex of the Ollama model digest (GET /api/tags, read only)
 #    for the model named by "# runner-model:" or by exactly one "model": "..." literal, or the first 12 hex of the sha256 of the file
 #    named by "# runner-model-file: <path>". When Ollama is unreachable or the model is not listed, it is the model name, and runner.log
-#    says so. A worker job whose model is not loaded exits 75 and does nothing else.
+#    says so. The Ollama runner loads the model before a worker job starts, so a worker no longer needs a prior load job.
 # --- v5.5.3 notes below ---
 # v5.5.3: LOCAL CONFIG. Machine-specific values live in runner_local.json next to this file (never committed):
 #    notify_url (completion webhook), job_cwd, build_path, vod_work, and lane_prefixes (job-name prefix meanings, documentation only).
@@ -183,7 +194,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v6.0.5"
+VER="v6.1.0"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -599,6 +610,9 @@ def goose_preempt(name,lp,need_mb,vm):
         return None
 # ---- v6.0.0 gpu lane: per-kind adaptive num_workers ----
 SAMPLE_S=2.0
+_RUNNER_DIR=os.path.dirname(os.path.abspath(__file__))
+if _RUNNER_DIR not in sys.path: sys.path.insert(0,_RUNNER_DIR)
+import ollama_runner as OL
 OLLAMA_PS=("http://127.0.0.1:11434/api/ps","http://127.0.0.1:11435/api/ps")   # read only (GET)
 KIND_RE=re.compile(r"\s*#\s*runner-kind\s*:\s*([A-Za-z0-9:._-]+)")
 ROLE_RE=re.compile(r"\s*#\s*runner-role\s*:\s*(\S+)")   # v5.6.2
@@ -616,16 +630,16 @@ OOM_CODES=(3221225495,-1073741801)   # 0xC0000017 STATUS_NO_MEMORY
 def _envf(name,default):
     try: return float(os.environ.get(name) or default)
     except Exception: return float(default)
-GPU_MAX_WORKERS=max(1,_gpu_cap() or int(_envf("RUNNER_GPU_MAX_WORKERS",32)))
+GPU_MAX_WORKERS=max(1,_gpu_cap() or int(_envf("RUNNER_GPU_MAX_WORKERS",64)))
 PROBE_COOLDOWN_S=_envf("RUNNER_PROBE_COOLDOWN_S",30)
 UNLOCK_JUMP_MB=_envf("RUNNER_UNLOCK_FREE_VRAM_JUMP_MB",2048)
 UNLOCK_IDLE_S=_envf("RUNNER_UNLOCK_IDLE_S",1800)
 UNLOCK_CHECK_S=_envf("RUNNER_UNLOCK_CHECK_S",10)
 UNLOCK_AFTER_S=_envf("RUNNER_UNLOCK_AFTER_S",3600)
-SAT_UTIL=_envf("RUNNER_GPU_SAT_UTIL",95)
+SAT_UTIL=_envf("RUNNER_GPU_SAT_UTIL",99)
 SAT_WINDOW_S=_envf("RUNNER_GPU_SAT_WINDOW_S",60)
 PROBE_WINDOW_S=_envf("RUNNER_PROBE_WINDOW_S",60)
-UTIL_FULL=_envf("RUNNER_GPU_UTIL_FULL",85)
+UTIL_FULL=_envf("RUNNER_GPU_UTIL_FULL",99)
 UTIL_WINDOW_S=_envf("RUNNER_GPU_UTIL_WINDOW_S",20)
 UTIL_MIN_SAMPLES=4
 SETTLE_S=_envf("RUNNER_OVERLOAD_SETTLE_S",20)
@@ -714,8 +728,10 @@ def _job_kind_base(path):
         m=ROLE_RE.match(l)
         if m:
             role=m.group(1).lower()
-            if role not in ("load","worker"):
-                rlog("runner-role '%s' in %s ignored; use load or worker"%(role[:40],os.path.basename(path))); role=None
+            if role=="load":
+                rlog("runner-role 'load' in %s ignored; the Ollama runner loads the model"%(os.path.basename(path))); role=None
+            elif role!="worker":
+                rlog("runner-role '%s' in %s ignored; use worker"%(role[:40],os.path.basename(path))); role=None
             break
     def keyed(k,src,o):
         if role and k!="unknown": return "%s:%s"%(k,role),src+"+role",o
@@ -782,6 +798,105 @@ def job_kind(path):
     except Exception: txt=""
     JOBMODEL[path]=job_model(txt)
     return with_model(path,_job_kind_base(path),txt)
+OLLAMA_HOLD={"on":False,"why":""}   # while True, Ollama gpu jobs wait so a slot restart can finish
+OLLAMA_FIT={}   # kind -> last fit message
+def job_uses_ollama(kind,ol):
+    return bool(ol) or str(kind or "").startswith("vision")
+def ollama_model_for(path,kind):
+    model=JOBMODEL.get(path)
+    if model: return model
+    try:
+        with open(path,encoding="utf-8",errors="replace") as f: txt=f.read(400000)
+    except Exception: txt=""
+    return job_model(txt)
+def ollama_serve_log():
+    return os.path.join(RS,"ollama-serve.log")
+def ollama_requeue_running(kind,why):
+    """Ask running jobs of <kind> to stop so they can be requeued after a slot restart."""
+    for name,_g in gpu_running(kind):
+        with STATE: KILLREQ[name]=why
+        job_log_line(name,"RUNNER OLLAMA: %s; this job is requeued after the server restart"%why)
+def ollama_apply_fit(kind,model,want,now=None):
+    """Keep 11434 slots equal to <want> and the model fully on the GPU. Lowers num_workers when the model spills.
+    Returns (ok, fitted, message). Never raises."""
+    now=time.time() if now is None else now
+    want=max(1,int(want))
+    OLLAMA_HOLD["on"]=True; OLLAMA_HOLD["why"]="fitting %s at %d slots"%(model,want)
+    try:
+        ok,fitted,msg=OL.fit_slots(model,want,log_path=ollama_serve_log())
+        OLLAMA_FIT[kind]=msg
+        with CTRL:
+            k=kstate(kind)
+            if fitted!=k["num_workers"]:
+                old=k["num_workers"]; k["num_workers"]=max(1,int(fitted))
+                if fitted<old:
+                    k["locked"]=True; k["locked_at"]=now; k["locked_reason"]="spill"; k["locked_workers"]=k["num_workers"]
+                    smp=gpu_sample(); k["locked_free_vram_mb"]=(float(smp["free"]) if smp else None)
+                    k["probing"]=False; k["probe_until"]=0.0
+                save_wstate()
+                rlog("OLLAMA FIT kind=%s: num_workers %d -> %d; %s lane=gpu"%(kind,old,k["num_workers"],msg))
+            elif ok:
+                rlog("OLLAMA READY kind=%s: %s lane=gpu"%(kind,msg))
+            else:
+                rlog("OLLAMA HOLD kind=%s: %s lane=gpu"%(kind,msg))
+        if not ok:
+            return False,fitted,msg
+        have=OL.live_slots()
+        with CTRL: nw=kstate(kind)["num_workers"]
+        if have!=nw:
+            return False,fitted,"slots %s != num_workers %d"%(have,nw)
+        if not OL.model_fully_on_gpu(model):
+            return False,fitted,"model %s is not fully on the GPU"%model
+        return True,fitted,msg
+    except Exception as e:
+        msg="%s: %s"%(type(e).__name__,str(e)[:160])
+        try: rlog("OLLAMA FIT failed kind=%s: %s lane=gpu"%(kind,msg))
+        except Exception: pass
+        return False,want,msg
+    finally:
+        OLLAMA_HOLD["on"]=False; OLLAMA_HOLD["why"]=""
+def ollama_prepare_admit(name,src,kind,ol,now=None):
+    """Before an Ollama job starts: slots == num_workers and the model fully on the GPU, or refuse."""
+    if not job_uses_ollama(kind,ol): return True,""
+    if OLLAMA_HOLD["on"]: return False,"Ollama server is restarting (%s)"%OLLAMA_HOLD["why"]
+    model=ollama_model_for(src,kind)
+    if not model: return False,"Ollama job %s names no model"%name
+    with CTRL: want=kstate(kind)["num_workers"]
+    have=OL.live_slots() if OL.port_up() else None
+    ready=have==want and OL.model_fully_on_gpu(model)
+    if ready: return True,"slots %d; %s fully on GPU"%(want,model)
+    if gpu_running(kind) and have!=want:
+        ollama_requeue_running(kind,"slot count %s != num_workers %d"%(have,want))
+    ok,fitted,msg=ollama_apply_fit(kind,model,want,now)
+    if not ok: return False,msg
+    return True,msg
+def ollama_after_count_change(kind,now=None):
+    """When an Ollama kind's num_workers changes, restart 11434 with that slot count before more requests."""
+    if not str(kind or "").startswith("vision") and not any(g.get("ollama") for _,g in gpu_running(kind)):
+        queued=False
+        try:
+            for f in os.listdir(INBOX):
+                if f.lower().endswith((".py",".ps1")) and job_kind_cached(os.path.join(INBOX,f))[0]==kind and job_kind_cached(os.path.join(INBOX,f))[2]:
+                    queued=True; break
+        except Exception: pass
+        if not queued: return
+    model=None
+    for name,g in gpu_running(kind):
+        src=os.path.join(RUNNING,name)
+        model=ollama_model_for(src,kind) or model
+        if model: break
+    if not model:
+        try:
+            for f in os.listdir(INBOX):
+                p=os.path.join(INBOX,f)
+                if job_kind_cached(p)[0]==kind:
+                    model=ollama_model_for(p,kind)
+                    if model: break
+        except Exception: pass
+    if not model: return
+    with CTRL: want=kstate(kind)["num_workers"]
+    ollama_requeue_running(kind,"num_workers changed to %d; restarting Ollama with matching slots"%want)
+    ollama_apply_fit(kind,model,want,now)
 def ollama_spills():
     """Models on either Ollama whose size_vram < size (part of the model is on the CPU). Read only."""
     out=set()
@@ -882,6 +997,7 @@ def trim_tick(now=None):
             save_wstate()
             logs.append("GPU SATURATION TRIM kind=%s: GPU use %.0f%% over %gs (>= %g%%) with %d workers; num_workers %d -> %d, no job killed: the next worker that ends is not replaced lane=gpu"%(kind,u,SAT_WINDOW_S,SAT_UTIL,nw,nw,nw-1))
         for l in logs: rlog(l)
+        ollama_after_count_change(kind,now)
         return kind
     except Exception as e:
         try: rlog("gpu saturation trim failed: %s"%type(e).__name__)
@@ -1047,10 +1163,21 @@ def gpu_admit(name,src,lp,vram,goose,now=None):
         ACTIVE["kind"]=kind
         if act is None:
             SIG["ol_base"]=set(x for x in ollama_spills() if " on :11434 " in x); SIG["ol_new"]=None; SIG["ol_t"]=0.0
+        probed=(cat=="probe"); old_n=n
     if goose!="owner":
         vm=vram_mb()
         if vm is not None and vm[0]<vram*1024.0<=vm[1]: goose_preempt(name,lp,vram*1024.0,vm)
     if cat=="probe": rlog("GPU PROBE %s %s lane=gpu"%(name,msg))
+    ok_ol,why_ol=ollama_prepare_admit(name,src,kind,ol,now)
+    if not ok_ol:
+        if probed:
+            with CTRL:
+                k=kstate(kind); k["num_workers"]=max(1,old_n); k["probing"]=False; k["probe_until"]=0.0
+                k["locked"]=True; k["locked_at"]=now; k["locked_reason"]="spill"; k["locked_workers"]=k["num_workers"]
+                save_wstate()
+            ollama_prepare_admit(name,src,kind,ol,now)
+        return False,"ollama","%s: waiting; %s"%(tag,why_ol),info
+    if why_ol: msg=msg+"; "+why_ol
     return True,cat,msg,info
 def overload(status,msg,now=None,kind=None,gone=None):
     """React to an overload signal on the active gpu kind (or <kind>). gone: a job of the kind that already ended (OOM crash).
@@ -1086,6 +1213,7 @@ def overload(status,msg,now=None,kind=None,gone=None):
         new=k["num_workers"]
         warn=floor and now-FLOORLOG.get(kind,-1e18)>=FLOOR_WARN_S
         if warn: FLOORLOG[kind]=now
+        count_changed=(new!=old)
     note="%s; num_workers %d -> %d; ceiling locked%s%s"%(msg,old,new,(" at %.0f MB free VRAM"%lk) if lk is not None else "", " (probe failed)" if was_probe else "")
     if victim:
         rlog("GPU OVERLOAD %s kind=%s: %s; killing the newest worker %s and requeueing it lane=gpu"%(status,kind,note,victim))
@@ -1097,6 +1225,8 @@ def overload(status,msg,now=None,kind=None,gone=None):
         fm="GPU OVERLOAD AT FLOOR kind=%s: one worker (%s) and still overloaded: %s. Not killing it; it runs to the end. Check whether the model or one job alone is too big for the card or RAM (for an Ollama model: its num_ctx or OLLAMA_NUM_PARALLEL)."%(kind,who,msg)
         rlog(fm+" lane=gpu"); job_log_line(who,fm)
         notify_now(who,"gpu","overload_floor",fm)
+    if count_changed or status=="spill":
+        ollama_after_count_change(kind,now)
     return victim
 def gj_start(name,info):
     kind,ksrc,ol=info
@@ -1104,7 +1234,6 @@ def gj_start(name,info):
     g={"kind":kind,"src":ksrc,"ollama":ol,"t0":now,"prespill":(ollama_spills() if ol else set())}
     with STATE: GJ[name]=g
     with CTRL: CHANGED[kind]=now
-    prespill_warn(name,g)
     return g
 def requeue_take(name):
     """Count one more requeue of <name>; False when it was requeued REQUEUE_MAX times already."""
@@ -1121,15 +1250,14 @@ def job_log_line(name,text):
             lf.write(time.strftime("%H:%M:%S ")+text+"\n")
     except Exception: pass
 def prespill_warn(name,g):
-    """v5.6.5: warn once when an Ollama job starts while a model on port 11434 is already spilled. Never raises, never bumps."""
+    """A spilled Ollama model is not a safe baseline. Admission already refused or refitted; this only logs if one slipped through."""
     try:
         if not g.get("ollama"): return
         pre=sorted(x for x in (g.get("prespill") or ()) if " on :11434 " in x)
         if not pre: return
-        msg="Ollama model already spilled to CPU/RAM when job started: %s"%"; ".join(pre)
-        rlog("WARNING (runner): %s: %s lane=gpu"%(name,msg))
-        job_log_line(name,"WARNING (runner): "+msg)
-        notify_now(name,"gpu","spill_warn",msg)
+        msg="Ollama model still spilled at start after the Ollama runner fit: %s"%"; ".join(pre)
+        rlog("ERROR (runner): %s: %s lane=gpu"%(name,msg))
+        job_log_line(name,"ERROR (runner): "+msg)
     except Exception: pass
 def shared_gpu_by_pid():
     """{pid: shared GPU memory MB} from the Windows counter GPU Process Memory\\Shared Usage; None when unavailable."""
@@ -1204,6 +1332,18 @@ def gpu_tick(now=None):
     with STATE: names=sorted(GJ.keys()); lanes=dict(RUN)
     if not names:
         SIG.update(swap_since=None,shared_since=None,shared_mb=0.0,shared_per={},ol_new=None); probe_tick(now); unlock_tick(now); return None
+    if OLLAMA_HOLD["on"] and OLLAMA_HOLD.get("why") and "restarting" not in str(OLLAMA_HOLD.get("why")):
+        kind=active_kind(); model=None
+        if kind:
+            for name,_g in gpu_running(kind):
+                model=ollama_model_for(os.path.join(RUNNING,name),kind) or model
+                if model: break
+        if kind and model:
+            with CTRL: want=kstate(kind)["num_workers"]
+            ok,fitted,msg=ollama_apply_fit(kind,model,max(1,want),now)
+            if ok:
+                OLLAMA_HOLD["on"]=False; OLLAMA_HOLD["why"]=""
+                rlog("OLLAMA HOLD cleared kind=%s: %s lane=gpu"%(kind,msg))
     s=gpu_sample(); m=mem_status()
     if s:
         s=dict(s); s["t"]=now; GPU_SAMPLES.append(s)
@@ -1231,8 +1371,12 @@ def gpu_tick(now=None):
     if now-SIG.get("ol_t",0.0)>=OL_EVERY_S:
         SIG["ol_t"]=now
         sp=set(x for x in ollama_spills() if " on :11434 " in x)
-        new=sorted(sp-set(SIG.get("ol_base") or ()))
-        SIG["ol_new"]=new or None
+        ollama_active=any(job_uses_ollama(g.get("kind"),g.get("ollama")) for _,g in gpu_running())
+        if ollama_active:
+            SIG["ol_new"]=sorted(sp) or None   # already spilled is a signal for Ollama kinds
+        else:
+            new=sorted(sp-set(SIG.get("ol_base") or ()))
+            SIG["ol_new"]=new or None
     oom=None
     for k in names:
         off=LOGOFF.get(k)
@@ -1254,8 +1398,27 @@ def gpu_tick(now=None):
         top=sorted(SIG["shared_per"].items(),key=lambda kv:-kv[1])
         ev=("shared_spill","GPU jobs spilling to shared memory (DRAM+CPU): %.0f MB shared GPU memory for %gs+ (%s)"%(SIG["shared_mb"],SHARED_S,", ".join("%s %.0f MB"%kv for kv in top if kv[1]>0)))
     elif SIG.get("ol_new"):
-        ev=("spill","Ollama spilled to CPU/RAM: %s"%"; ".join(SIG["ol_new"]))
-        SIG["ol_base"]=set(SIG.get("ol_base") or ())|set(SIG["ol_new"]); SIG["ol_new"]=None   # counts once
+        ollama_active=any(job_uses_ollama(g.get("kind"),g.get("ollama")) for _,g in gpu_running())
+        if ollama_active:
+            kind=active_kind(); model=None
+            for name,_g in gpu_running(kind):
+                model=ollama_model_for(os.path.join(RUNNING,name),kind) or model
+                if model: break
+            spill_msg="Ollama spilled to CPU/RAM: %s"%"; ".join(SIG["ol_new"]); SIG["ol_new"]=None
+            if model:
+                with CTRL: want=kstate(kind)["num_workers"]
+                ok,fitted,msg=ollama_apply_fit(kind,model,want,now)
+                if ok:
+                    rlog("OLLAMA REFIT kind=%s after spill: %s lane=gpu"%(kind,msg))
+                    ollama_requeue_running(kind,"model spilled; reloaded fully onto the GPU at %d slots"%fitted)
+                else:
+                    OLLAMA_HOLD["on"]=True; OLLAMA_HOLD["why"]=msg
+                    rlog("OLLAMA HOLD kind=%s: spilled and could not place the model fully on the GPU: %s lane=gpu"%(kind,msg))
+                    for k in names: flag(k,lanes.get(k,"gpu"),"spill",spill_msg)
+            ev=None
+        else:
+            ev=("spill","Ollama spilled to CPU/RAM: %s"%"; ".join(SIG["ol_new"]))
+            SIG["ol_base"]=set(SIG.get("ol_base") or ())|set(SIG["ol_new"]); SIG["ol_new"]=None
     elif oom:
         ev=("oom","%s in %s"%(oom[1],oom[0]))
     victim=None
@@ -1290,7 +1453,12 @@ def try_reload():
     try: py_compile.compile(NEXT,doraise=True)
     except Exception as e:
         rlog("reload: job_runner_next.py does not compile, ignored and renamed: %s"%e); os.replace(NEXT,NEXT+".bad"); return
-    shutil.copyfile(SELF,PREV); os.replace(NEXT,SELF); rlog("reload: installed new job_runner.py; starting it with --handoff")
+    shutil.copyfile(SELF,PREV); os.replace(NEXT,SELF)
+    nxt_ol=os.path.join(RS,"ollama_runner_next.py"); live_ol=os.path.join(RS,"ollama_runner.py")
+    if os.path.exists(nxt_ol):
+        try: py_compile.compile(nxt_ol,doraise=True); os.replace(nxt_ol,live_ol); rlog("reload: installed new ollama_runner.py")
+        except Exception as e: rlog("reload: ollama_runner_next.py does not compile, ignored: %s"%e)
+    rlog("reload: installed new job_runner.py; starting it with --handoff")
     exe=sys.executable
     if IS_NT and exe.lower().endswith("python.exe") and os.path.exists(exe[:-10]+"pythonw.exe"): exe=exe[:-10]+"pythonw.exe"
     subprocess.Popen([exe,SELF,"--handoff"],creationflags=CNW|NPG,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,cwd=RS,close_fds=True)
@@ -1338,7 +1506,7 @@ def run_job(name,run,lane,to):
             if lane=="gpu":
                 kind=g["kind"] if g else job_kind(run)[0]
                 if killed and why==killed:
-                    requeue=True; rq_why="killed as the newest worker on an overload"
+                    requeue=True; rq_why="killed as the newest worker on an overload" if not str(killed).startswith("num_workers") and "slot" not in str(killed) and "Ollama" not in str(killed) else "requeued after an Ollama slot restart"
                 elif "oom" in errs and code!=0 and not why:
                     overload("oom",errs["oom"],kind=kind,gone=name)
                     requeue=True; rq_why="crashed with an out-of-memory error"
@@ -1435,6 +1603,11 @@ def schedule():
                 vm=vram_mb()
                 if vm is not None and vm[0]<vram*1024.0<=vm[1]: goose_preempt(name,lp,vram*1024.0,vm)
             if lane=="gpu":
+                kind0,ksrc0,ol0=job_kind_cached(src)
+                if OLLAMA_HOLD["on"] and job_uses_ollama(kind0,ol0):
+                    ahead+=1
+                    if WAITLOG.get(name+"|ol",0)+15<now: WAITLOG[name+"|ol"]=now; rlog("GPU WAIT %s Ollama server restarting (%s) lane=gpu"%(name,OLLAMA_HOLD["why"]))
+                    continue
                 ok,cat,msg,ginfo=gpu_admit(name,src,lp,vram,goose)
                 if not ok:
                     ahead+=1

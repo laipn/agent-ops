@@ -1,4 +1,4 @@
-"""Tests for runner v6.0.5: the per-kind adaptive num_workers loop of the gpu lane.
+"""Tests for runner v6.1.0: the per-kind adaptive num_workers loop of the gpu lane.
 
   python -m pytest runner/tests            # or: python runner/tests/test_gpu_v600.py
 
@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RUNNER = os.path.join(os.path.dirname(HERE), "job_runner.py")
 BASE_ENV = {"RUNNER_FAKE_VRAM_FREE_MB": "20000", "RUNNER_FAKE_VRAM_TOTAL_MB": "24000",
             "RUNNER_GOOSE_PS_URL": "http://127.0.0.1:9/api/ps", "RUNNER_NOTIFY_URL": "http://127.0.0.1:9/",
-            "RUNNER_OLLAMA_TAGS_URL": "http://127.0.0.1:9/api/tags"}
+            "RUNNER_OLLAMA_TAGS_URL": "http://127.0.0.1:9/api/tags", "RUNNER_OLLAMA_FAKE": "1"}
 KIND = "vis:p4:worker"
 JOB = "# runner-lane: gpu\n# runner-kind: vis:p4\n# runner-role: worker\n# runner-readonly: yes\n"
 HOMES = []
@@ -32,6 +32,8 @@ def load(extra=None):
     m.notes = []
     m.notify_now = lambda name, lane, status, msg: m.notes.append((name, status, msg))
     m.ollama_spills = lambda: set()
+    m.OL.STATE.update(slots=None, model=None, size=10e9, size_vram=10e9, restarts=0, loads=0)
+    m.OLLAMA_HOLD["on"] = False; m.OLLAMA_HOLD["why"] = ""
     m.home = home
     return m
 
@@ -62,14 +64,14 @@ def teardown_module(module=None):
 # ---- defaults and the start ----
 def test_version_and_defaults():
     m = load()
-    assert m.VER == "v6.0.5"
+    assert m.VER == "v6.1.0"
     assert m.LANE_LIMITS["resolve"] == 1
     assert m.LANE_LIMITS["cpu"] == (os.cpu_count() or 1)
-    assert (m.SAT_UTIL, m.SAT_WINDOW_S) == (95.0, 60.0)
-    assert (m.GPU_MAX_WORKERS, m.PROBE_COOLDOWN_S, m.PROBE_WINDOW_S) == (32, 30.0, 60.0)
+    assert (m.SAT_UTIL, m.SAT_WINDOW_S) == (99.0, 60.0)
+    assert (m.GPU_MAX_WORKERS, m.PROBE_COOLDOWN_S, m.PROBE_WINDOW_S) == (64, 30.0, 60.0)
     assert (m.UNLOCK_JUMP_MB, m.UNLOCK_IDLE_S, m.UNLOCK_AFTER_S) == (2048.0, 1800.0, 3600.0)
     assert not hasattr(m, "PROBE_BASE_S") and not hasattr(m, "PROBE_MAX_S")
-    assert (m.UTIL_FULL, m.UTIL_WINDOW_S, m.SHARED_MB, m.SHARED_S, m.SWAP_LOAD, m.SWAP_S) == (85.0, 20.0, 512.0, 16.0, 99.0, 16.0)
+    assert (m.UTIL_FULL, m.UTIL_WINDOW_S, m.SHARED_MB, m.SHARED_S, m.SWAP_LOAD, m.SWAP_S) == (99.0, 20.0, 512.0, 16.0, 99.0, 16.0)
     assert (m.SETTLE_S, m.REQUEUE_MAX, m.FLOOR_WARN_S) == (20.0, 3, 600.0)
     for gone in ("kind_reserve", "blame_event", "check_suspect", "raise_reserve", "fade_bumps", "expire_kind", "p95", "outstanding", "STATS_MEM", "GPU_STARVE_S", "GPU_MARGIN_MB"):
         assert not hasattr(m, gone), gone
@@ -121,14 +123,14 @@ def test_probe_when_gpu_not_full_and_clean():
 
 def test_no_probe_when_gpu_full():
     m = load(); now = time.time()
-    running(m, "a.py", t0=now - 100); idle_gpu(m, now, util=90.0)
+    running(m, "a.py", t0=now - 100); idle_gpu(m, now, util=99.5)
     ok, cat, msg, _ = admit(m, "b.py", now)
     assert not ok and "full" in msg and m.kstate(KIND)["num_workers"] == 1
 
 def test_no_probe_on_a_momentary_dip():
     m = load(); now = time.time()
-    running(m, "a.py", t0=now - 100); idle_gpu(m, now, util=99.0)
-    m.GPU_SAMPLES[0]["util"] = 0.0          # one low sample; the window average stays full
+    running(m, "a.py", t0=now - 100); idle_gpu(m, now, util=100.0)
+    m.GPU_SAMPLES[0]["util"] = 92.0         # one low sample; the window average stays full
     ok, _, msg, _ = admit(m, "b.py", now)
     assert not ok and "full" in msg
 
@@ -446,7 +448,7 @@ def test_oom_crash_alone_is_a_floor_warning():
 def sat_samples(m, now, util, secs=62.0):
     m.GPU_SAMPLES[:] = [{"t": now - i * 2.0, "util": util} for i in range(int(secs / 2.0) + 1)]
 
-def sat_setup(m, now, n=3, util=98.0):
+def sat_setup(m, now, n=3, util=99.5):
     k = m.kstate(KIND); k["num_workers"] = n
     for i in range(n): running(m, "s%d.py" % i, t0=now - 300 + i)
     m.CHANGED[KIND] = now - 300
@@ -464,13 +466,13 @@ def test_passive_trim_after_60s_saturated_without_kill():
     assert k["num_workers"] == 2 and k["trimmed_from"] == 3 and abs(k["trimmed_at"] - now) < 1e-6
     assert not m.KILLREQ and len(m.gpu_running(KIND)) == 3       # nothing killed
     assert "GPU SATURATION TRIM kind=" + KIND in rlog_text(m)
-    sat_samples(m, now + 70, 98.0)
+    sat_samples(m, now + 70, 99.5)
     assert m.trim_tick(now + 70) is None and k["num_workers"] == 2   # no second trim while the extra worker still runs
 
 def test_no_trim_before_full_window_or_below_95_or_at_floor():
     m = load(); now = time.time()
     k = sat_setup(m, now, n=3)
-    sat_samples(m, now, 98.0, secs=40.0)
+    sat_samples(m, now, 99.5, secs=40.0)
     assert m.trim_tick(now) is None and k["num_workers"] == 3
     sat_samples(m, now, 92.0)
     assert m.trim_tick(now) is None and k["num_workers"] == 3
@@ -491,7 +493,7 @@ def test_stays_at_n_minus_1_while_gpu_at_least_85():
     assert m.trim_tick(now) == KIND
     finish_one(m, "s2.py")
     t = now + 100
-    idle_gpu(m, t, util=90.0)
+    idle_gpu(m, t, util=99.0)
     ok, _, msg, _ = admit(m, "n.py", t)
     assert not ok and k["num_workers"] == 2, msg
 
@@ -668,7 +670,7 @@ def test_kind_key_role_and_model_unchanged():
     try:
         m = load({"RUNNER_OLLAMA_TAGS_URL": "http://127.0.0.1:%d/api/tags" % srv.server_address[1]})
         def key(n, t): return m.job_kind(job(m, n, t))[0]
-        assert key("a.py", "# runner-kind: vision:p4\n# runner-role: load\n") == "vision:p4:load"
+        assert key("a.py", "# runner-kind: vision:p4\n# runner-role: load\n") == "vision:p4"
         assert key("b.py", "# runner-kind: vision:p4\n# runner-role: loader\n") == "vision:p4"
         assert key("c.py", "# runner-role: worker\nfrom faster_whisper import WhisperModel\n") == "whisper:worker"
         assert key("d.py", "# runner-kind: vision:p4\n# runner-role: worker\n# runner-model: example-vision\n") == "vision:p4:worker@ab12cd34ef56"
@@ -701,14 +703,13 @@ def test_sticky_kind_does_not_deadlock_on_a_chain():
 def run_runner(home, jobs, until, timeout=90, extra=None):
     if os.name == "nt":
         dest = os.path.join(home, ".venv")
+        dest_scripts = os.path.join(dest, "Scripts")
         src_scripts = os.path.dirname(sys.executable)
-        src = os.path.dirname(src_scripts)
-        if (not os.path.exists(os.path.join(dest, "Scripts", "python.exe"))
-                and os.path.basename(src_scripts).lower() == "scripts"
-                and os.path.exists(os.path.join(src_scripts, "python.exe"))):
-            try: os.symlink(src, dest, target_is_directory=True)
+        if not os.path.exists(os.path.join(dest_scripts, "python.exe")):
+            os.makedirs(dest, exist_ok=True)
+            try: os.symlink(src_scripts, dest_scripts, target_is_directory=True)
             except OSError:
-                subprocess.check_call(["cmd", "/c", "mklink", "/J", dest, src], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.check_call(["cmd", "/c", "mklink", "/J", dest_scripts, src_scripts], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     inbox = os.path.join(home, "jobs", "inbox"); os.makedirs(inbox, exist_ok=True)
     for i, (n, body) in enumerate(jobs):
         p = os.path.join(inbox, n)
@@ -737,7 +738,7 @@ def test_e2e_one_kind_at_a_time_and_state_file():
     lines = txt.splitlines()
     starts = [re.search(r" start (\S+) \(timeout", l).group(1) for l in lines if re.search(r" start \S+ \(timeout", l)]
     assert starts == ["d1.py", "d2.py", "x1.py"], starts
-    assert "gpu kind other:dry is active" in txt and "gpu lane v6.0.5" in txt
+    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.0" in txt
     st = json.load(open(os.path.join(home, "gpu_workers.json")))
     assert st["kinds"]["other:dry"]["num_workers"] == 1 and st["kinds"]["other:alt"]["num_workers"] == 1
 
@@ -755,6 +756,80 @@ def test_e2e_oom_crash_is_requeued_then_succeeds():
     assert "REQUEUED (runner)" in jl and jl.rstrip().endswith("EXIT CODE 0")
     st = json.load(open(os.path.join(home, "gpu_workers.json")))
     assert "o1.py" not in st["requeues"]
+
+# ---- v6.1.0 Ollama runner ----
+OLJOB = ("# runner-lane: gpu\n# runner-kind: vision:fa\n# runner-role: worker\n"
+         "# runner-model: qwen3-vl:8b-instruct\n# runner-readonly: yes\n"
+         "import urllib.request\nurllib.request.urlopen('http://127.0.0.1:11434/api/ps')\n")
+OLKIND = "vision:fa:worker@qwen3-vl:8b-instruct"
+
+def test_ollama_admit_starts_server_with_matching_slots():
+    m = load(); now = time.time()
+    ok, cat, msg, info = admit(m, "w.py", now, text=OLJOB)
+    assert ok, msg
+    assert m.OL.live_slots() == m.kstate(info[0])["num_workers"] == 1
+    assert m.OL.model_fully_on_gpu("qwen3-vl:8b-instruct")
+    assert "fully on GPU" in msg or "slots 1" in msg
+
+def test_ollama_probe_restarts_slots_before_the_extra_worker():
+    m = load(); now = time.time()
+    ok, _, msg, info = admit(m, "a.py", now, text=OLJOB)
+    assert ok, msg
+    kind = info[0]
+    running(m, "a.py", kind=kind, t0=now - 100)
+    with m.STATE: m.GJ["a.py"]["ollama"] = True
+    idle_gpu(m, now, kind=kind)
+    ok, cat, msg, _ = admit(m, "b.py", now, text=OLJOB)
+    assert ok and cat == "probe", msg
+    assert m.kstate(kind)["num_workers"] == 2
+    assert m.OL.live_slots() == 2
+
+def test_already_spilled_model_is_not_a_safe_baseline():
+    m = load({"RUNNER_FAKE_OLLAMA_SPILL_ABOVE": "1"}); now = time.time()
+    m.kstate("vision:fa:worker@qwen3-vl:8b-instruct")["num_workers"] = 4
+    ok, cat, msg, info = admit(m, "w.py", now, text=OLJOB)
+    assert ok, msg
+    kind = info[0]
+    assert m.kstate(kind)["num_workers"] == 1
+    assert m.OL.live_slots() == 1
+    assert m.OL.model_fully_on_gpu("qwen3-vl:8b-instruct")
+    running(m, "w.py", kind=kind, t0=now)
+    with m.STATE: m.GJ["w.py"]["ollama"] = True
+    m.ollama_spills = lambda: {"qwen3-vl:8b-instruct on :11434 (7.8 of 10.0 GB on GPU)"}
+    m.JOBMODEL[os.path.join(m.home, "jobs", "running", "w.py")] = "qwen3-vl:8b-instruct"
+    os.makedirs(os.path.join(m.home, "jobs", "running"), exist_ok=True)
+    src = os.path.join(m.home, "jobs", "running", "w.py")
+    with open(src, "w", encoding="utf-8") as f: f.write(OLJOB)
+    # Force a spilled live model at the current slot count; the tick must refit, not warn and continue.
+    m.OL.STATE["slots"] = 1; m.OL.STATE["model"] = "qwen3-vl:8b-instruct"
+    m.OL.STATE["size"] = 10e9; m.OL.STATE["size_vram"] = 7.8e9
+    m.SIG["ol_t"] = 0
+    m.gpu_tick(now + 10)
+    assert m.OL.model_fully_on_gpu("qwen3-vl:8b-instruct")
+    assert "WARNING (runner)" not in rlog_text(m) or "already spilled" not in rlog_text(m)
+
+def test_ollama_hold_when_even_one_slot_spills():
+    m = load({"RUNNER_FAKE_OLLAMA_SPILL_ABOVE": "0"}); now = time.time()
+    ok, cat, msg, _ = admit(m, "w.py", now, text=OLJOB)
+    assert not ok and cat == "ollama", msg
+    assert "spilled" in msg or "GPU" in msg
+
+def test_slot_count_follows_worker_count_after_overload():
+    m = load(); now = time.time()
+    ok, _, msg, info = admit(m, "a.py", now, text=OLJOB)
+    kind = info[0]
+    m.kstate(kind)["num_workers"] = 3
+    m.OL.ensure_slots(3); m.OL.load_model("qwen3-vl:8b-instruct")
+    for i, n in enumerate(("a.py", "b.py", "c.py")):
+        running(m, n, kind=kind, t0=now - 100 + i)
+        with m.STATE: m.GJ[n]["ollama"] = True
+        m.JOBMODEL[os.path.join(m.RUNNING, n)] = "qwen3-vl:8b-instruct"
+        os.makedirs(m.RUNNING, exist_ok=True)
+        with open(os.path.join(m.RUNNING, n), "w", encoding="utf-8") as f: f.write(OLJOB)
+    v = m.overload("swap", "system RAM at 99%", now, kind=kind)
+    assert v == "c.py"
+    assert m.kstate(kind)["num_workers"] == 2
+    assert m.OL.live_slots() == 2
 
 if __name__ == "__main__":
     fails = 0; names = [n for n in sorted(globals()) if n.startswith("test_")]
