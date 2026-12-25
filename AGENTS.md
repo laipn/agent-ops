@@ -135,7 +135,7 @@ The file also counts, under `requeues`, how often the runner requeued each job. 
   - On Windows, the runner reads the `GPU Process Memory\Shared Usage` counter without opening a window. Without the counter, or on other systems, the runner skips this check.
   - A value of 0 turns the check off.
 - **Ollama spill.** A model on the runner's Ollama (port 11434) newly shows `size_vram` below `size` in `GET /api/ps`. The spill counts once, when it appears, because killing workers does not move a loaded model back onto the card. A model already spilled when the kind's batch started does not count. Port 11435 belongs to the other local model server, and a spill there never counts.
-- **Swapping.** System memory use stays at 96% or more for 16s.
+- **Swapping.** System memory use stays at 99% or more for 16s.
 - **Out of memory.** A running gpu-lane job prints out-of-memory text, or a gpu-lane job exits non-zero with out-of-memory text or the `STATUS_NO_MEMORY` exit code.
 
 ### Responding to overload

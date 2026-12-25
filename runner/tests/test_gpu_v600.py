@@ -69,7 +69,7 @@ def test_version_and_defaults():
     assert (m.GPU_MAX_WORKERS, m.PROBE_COOLDOWN_S, m.PROBE_WINDOW_S) == (32, 30.0, 60.0)
     assert (m.UNLOCK_JUMP_MB, m.UNLOCK_IDLE_S, m.UNLOCK_AFTER_S) == (2048.0, 1800.0, 3600.0)
     assert not hasattr(m, "PROBE_BASE_S") and not hasattr(m, "PROBE_MAX_S")
-    assert (m.UTIL_FULL, m.UTIL_WINDOW_S, m.SHARED_MB, m.SHARED_S, m.SWAP_LOAD, m.SWAP_S) == (85.0, 20.0, 512.0, 16.0, 96.0, 16.0)
+    assert (m.UTIL_FULL, m.UTIL_WINDOW_S, m.SHARED_MB, m.SHARED_S, m.SWAP_LOAD, m.SWAP_S) == (85.0, 20.0, 512.0, 16.0, 99.0, 16.0)
     assert (m.SETTLE_S, m.REQUEUE_MAX, m.FLOOR_WARN_S) == (20.0, 3, 600.0)
     for gone in ("kind_reserve", "blame_event", "check_suspect", "raise_reserve", "fade_bumps", "expire_kind", "p95", "outstanding", "STATS_MEM", "GPU_STARVE_S", "GPU_MARGIN_MB"):
         assert not hasattr(m, gone), gone
@@ -142,7 +142,7 @@ def test_no_probe_without_enough_samples_or_right_after_a_start():
     assert not ok and "after the last start" in msg
 
 def test_no_probe_when_spilling_or_swapping():
-    for setup in ({"shared_mb": 600.0}, {"swap_since": 1.0, "ram_load": 97.0}, {"ol_new": ["m on :11434 (4.0 of 9.0 GB on GPU)"]}):
+    for setup in ({"shared_mb": 600.0}, {"swap_since": 1.0, "ram_load": 99.0}, {"ol_new": ["m on :11434 (4.0 of 9.0 GB on GPU)"]}):
         m = load(); now = time.time()
         running(m, "a.py", t0=now - 100); idle_gpu(m, now); m.SIG.update(setup)
         ok, _, msg, _ = admit(m, "b.py", now)
@@ -179,7 +179,7 @@ def test_overload_kills_newest_and_lowers_to_running_count():
     m = load(); now = time.time()
     k = m.kstate(KIND); k["num_workers"] = 3
     for i, n in enumerate(("a.py", "b.py", "c.py")): running(m, n, t0=now - 100 + i)
-    v = m.overload("swap", "system RAM at 97%", now)
+    v = m.overload("swap", "system RAM at 99%", now)
     assert v == "c.py" and "c.py" in m.KILLREQ
     assert k["num_workers"] == 2 and k["locked"] is True and k["locked_free_vram_mb"] == 20000.0 and abs(k["locked_at"] - now) < 1e-6
     assert m.overload("swap", "again", now + 5) is None          # settling
@@ -224,7 +224,7 @@ def test_overload_without_probe_locks_too():
     k = m.kstate(KIND); k["num_workers"] = 3
     for i, n in enumerate(("a.py", "b.py", "c.py")): running(m, n, t0=now - 100 + i)
     free_vram(m, 1500.0)
-    assert m.overload("swap", "system RAM at 97%", now) == "c.py"
+    assert m.overload("swap", "system RAM at 99%", now) == "c.py"
     assert k["locked"] is True and k["locked_free_vram_mb"] == 1500.0 and k["num_workers"] == 2
 
 def test_floor_overload_locks_too():
@@ -553,7 +553,7 @@ def test_overload_clears_trim_state_and_sets_locked_workers():
     assert k["trim_locked"] is True
     running(m, "n.py", t0=t)
     m.SIG["settle_until"] = 0.0
-    m.overload("swap", "system RAM at 97%", t + 70)
+    m.overload("swap", "system RAM at 99%", t + 70)
     assert "trim_locked" not in k and "trimmed_from" not in k
     assert k["locked"] is True and k["locked_workers"] == k["num_workers"] == 2
 
@@ -567,15 +567,15 @@ def tick_setup(m, now, n=3):
 
 def test_tick_ram_swap_sustained_kills_newest():
     m = load(); now = time.time(); tick_setup(m, now)
-    m.mem_status = lambda: {"load": 97.0, "avail": 500.0, "total": 32000.0}
+    m.mem_status = lambda: {"load": 99.0, "avail": 500.0, "total": 32000.0}
     assert m.gpu_tick(now) is None and m.gpu_tick(now + 10) is None
     assert m.gpu_tick(now + 16) == "w2.py"
     assert m.kstate(KIND)["num_workers"] == 2
-    with m.STATE: assert m.JERR["w0.py"]["swap"].startswith("system RAM at 97%")
+    with m.STATE: assert m.JERR["w0.py"]["swap"].startswith("system RAM at 99%")
 
 def test_tick_brief_ram_peak_is_ignored():
     m = load(); now = time.time(); tick_setup(m, now)
-    loads = iter([97.0, 97.0, 80.0, 97.0, 97.0])
+    loads = iter([99.0, 99.0, 80.0, 99.0, 99.0])
     m.mem_status = lambda: {"load": next(loads), "avail": 500.0, "total": 32000.0}
     for t in (0, 8, 10, 12, 20): assert m.gpu_tick(now + t) is None
 

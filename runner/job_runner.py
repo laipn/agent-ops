@@ -42,7 +42,7 @@
 #    overload keeps the higher count.
 #    OVERLOAD SIGNALS: (a) VRAM spill: the gpu jobs' process trees hold more than RUNNER_SHARED_SPILL_MB (512) MB of shared GPU memory
 #    (the Windows counter GPU Process Memory\Shared Usage, read through PDH without a window) for RUNNER_SHARED_SPILL_S (16) s, or a
-#    model on the runner's Ollama (port 11434, GET /api/ps) newly shows size_vram below size; (b) RAM swap: system RAM at 96% or more
+#    model on the runner's Ollama (port 11434, GET /api/ps) newly shows size_vram below size; (b) RAM swap: system RAM at 99% or more
 #    for 16 s; (c) CUDA OOM: out-of-memory text in a running gpu job's output, or a gpu job that exits non-zero with out-of-memory
 #    text or STATUS_NO_MEMORY. A spill on port 11435 (Goose) is not a signal. An Ollama spill counts once, when it appears, because
 #    killing workers does not move a loaded model back to the card. A model already spilled when the kind's batch started does not
@@ -629,7 +629,7 @@ UTIL_FULL=_envf("RUNNER_GPU_UTIL_FULL",85)
 UTIL_WINDOW_S=_envf("RUNNER_GPU_UTIL_WINDOW_S",20)
 UTIL_MIN_SAMPLES=4
 SETTLE_S=_envf("RUNNER_OVERLOAD_SETTLE_S",20)
-SWAP_LOAD=96.0; SWAP_S=16.0
+SWAP_LOAD=99.0; SWAP_S=16.0
 SHARED_MB=_envf("RUNNER_SHARED_SPILL_MB",512)
 SHARED_S=_envf("RUNNER_SHARED_SPILL_S",16)
 OL_EVERY_S=10.0
