@@ -1,4 +1,4 @@
-"""Tests for runner v6.1.5: the per-kind adaptive num_workers loop of the gpu lane.
+"""Tests for runner v6.1.6: the per-kind adaptive num_workers loop of the gpu lane.
 
   python -m pytest runner/tests            # or: python runner/tests/test_gpu_v600.py
 
@@ -65,7 +65,7 @@ def teardown_module(module=None):
 # ---- defaults and the start ----
 def test_version_and_defaults():
     m = load()
-    assert m.VER == "v6.1.5"
+    assert m.VER == "v6.1.6"
     assert m.LANE_LIMITS["resolve"] == 1
     assert m.LANE_LIMITS["cpu"] == (os.cpu_count() or 1)
     assert (m.SAT_UTIL, m.SAT_WINDOW_S) == (99.0, 60.0)
@@ -145,11 +145,18 @@ def test_no_probe_without_enough_samples_or_right_after_a_start():
     assert not ok and "after the last start" in msg
 
 def test_no_probe_when_spilling_or_swapping():
-    for setup in ({"shared_mb": 600.0}, {"swap_since": 1.0, "ram_load": 95.0}, {"cpu_since": 1.0, "cpu_load": 95.0}, {"ol_new": ["m on :11434 (4.0 of 9.0 GB on GPU)"]}):
+    for setup in ({"shared_mb": 600.0}, {"swap_since": 1.0, "ram_load": 95.0}, {"ol_new": ["m on :11434 (4.0 of 9.0 GB on GPU)"]}):
         m = load(); now = time.time()
         running(m, "a.py", t0=now - 100); idle_gpu(m, now); m.SIG.update(setup)
         ok, _, msg, _ = admit(m, "b.py", now)
         assert not ok and "overloaded" in msg, (setup, msg)
+
+def test_cpu_does_not_block_gpu_probe():
+    m = load(); now = time.time()
+    running(m, "a.py", t0=now - 100); idle_gpu(m, now)
+    m.SIG.update({"cpu_since": 1.0, "cpu_load": 95.0})
+    m.cpu_status = lambda: 95.0
+    assert m.overload_now() is None
 
 def test_no_probe_during_fixed_cooldown_or_at_ceiling():
     m = load(); now = time.time()
@@ -402,6 +409,15 @@ def test_shared_lock_keeps_30min_idle_and_1h_unlocks():
     assert k["locked"] is False
     assert "time limit" in rlog_text(m)
 
+def test_cpu_lock_unlocks_at_once():
+    m = load(); now = time.time()
+    k = m.kstate(KIND)
+    k.update({"num_workers": 1, "locked": True, "locked_at": now, "locked_reason": "cpu",
+              "locked_free_vram_mb": 3000.0, "locked_workers": 1})
+    m.unlock_tick(now + 1, force=True)
+    assert k["locked"] is False and "locked_reason" not in k
+    assert "CPU cap no longer locks" in rlog_text(m)
+
 def test_ollama_spill_lock_still_unlocks_on_free_vram_jump():
     m = load(); now = time.time()
     k = lock_by_failed_probe(m, now, free=3000.0, status="spill")
@@ -585,13 +601,13 @@ def test_tick_brief_ram_peak_is_ignored():
         cur["load"] = pct
         assert m.gpu_tick(now + t) is None
 
-def test_tick_cpu_sustained_kills_newest():
+def test_tick_cpu_sustained_does_not_kill_gpu_jobs():
     m = load(); now = time.time(); tick_setup(m, now)
     m.cpu_status = lambda: 95.0
     assert m.gpu_tick(now) is None and m.gpu_tick(now + 10) is None
-    assert m.gpu_tick(now + 16) == "w2.py"
-    assert m.kstate(KIND)["num_workers"] == 2
-    with m.STATE: assert m.JERR["w0.py"]["cpu"].startswith("CPU at 95%")
+    assert m.gpu_tick(now + 16) is None
+    assert m.kstate(KIND)["num_workers"] == 3
+    with m.STATE: assert "w2.py" not in m.KILLREQ
 
 def test_tick_brief_cpu_peak_is_ignored():
     m = load(); now = time.time(); tick_setup(m, now)
@@ -601,15 +617,28 @@ def test_tick_brief_cpu_peak_is_ignored():
         cur["load"] = pct
         assert m.gpu_tick(now + t) is None
 
-def test_admit_waits_when_cpu_or_ram_is_at_the_cap():
+def test_admit_waits_when_ram_is_at_the_cap():
     m = load(); now = time.time()
     m.mem_status = lambda: {"load": 95.0, "avail": 500.0, "total": 32000.0}
     ok, cat, msg, _ = admit(m, "a.py", now)
     assert not ok and cat == "full" and "RAM" in msg, msg
+
+def test_gpu_admit_starts_when_cpu_is_at_the_cap():
     m = load(); now = time.time()
     m.cpu_status = lambda: 95.0
     ok, cat, msg, _ = admit(m, "a.py", now)
-    assert not ok and cat == "full" and "CPU" in msg, msg
+    assert ok and cat == "fit", msg
+
+def test_cpu_cap_kills_cpu_job_and_leaves_gpu_jobs():
+    m = load(); now = time.time(); tick_setup(m, now)
+    with m.STATE: m.RUN["cpu_work.py"] = "cpu"
+    m.cpu_status = lambda: 95.0
+    assert m.gpu_tick(now) is None
+    assert m.gpu_tick(now + 16) is None
+    assert m.kstate(KIND)["num_workers"] == 3
+    with m.STATE:
+        assert "cpu_work.py" in m.KILLREQ
+        assert "w2.py" not in m.KILLREQ
 
 def test_host_cap_kills_newest_cpu_job_when_no_gpu_job_runs():
     m = load(); now = time.time()
@@ -819,7 +848,7 @@ def test_e2e_one_kind_at_a_time_and_state_file():
     lines = txt.splitlines()
     starts = [re.search(r" start (\S+) \(timeout", l).group(1) for l in lines if re.search(r" start \S+ \(timeout", l)]
     assert starts == ["d1.py", "d2.py", "x1.py"], starts
-    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.5" in txt
+    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.6" in txt
     st = json.load(open(os.path.join(home, "gpu_workers.json")))
     assert st["kinds"]["other:dry"]["num_workers"] == 1 and st["kinds"]["other:alt"]["num_workers"] == 1
 

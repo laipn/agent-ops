@@ -71,7 +71,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics-card workers and model jobs
 
-The runner (`runner/job_runner.py`, v6.1.5) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
+The runner (`runner/job_runner.py`, v6.1.6) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
 
 Ollama jobs on port 11434 also go through `runner/ollama_runner.py`. While asks are in flight, that helper leaves the live slot count alone. After those asks finish, it applies the new `num_workers` and restarts the server once with the matching slot count.
 
@@ -137,7 +137,7 @@ The file also counts, under `requeues`, how often the runner requeued each job. 
   - On Windows, the runner reads the `GPU Process Memory\Shared Usage` counter without opening a window. Without the counter, or on other systems, the runner skips this check.
   - A value of 0 turns the check off.
 - **Ollama spill.** A model on the runner's Ollama (port 11434) shows `size_vram` below `size` in `GET /api/ps`. An already-spilled model counts. The Ollama runner restarts 11434, reloads the model fully onto the GPU, and lowers slots and `num_workers` until it fits. If even one slot still spills, it stops admitting jobs of that kind. Port 11435 belongs to the other local model server, and a spill there never counts.
-- **Host CPU or memory cap.** The runner will not start a job while CPU or RAM is at or over 95% (`CPU_LOAD`, `SWAP_LOAD`). If either stays at or over 95% for 16s, it kills the newest running job. A `pause_gaming` hold may start while CPU or RAM is at or over 95%, and the host cap does not kill that hold. Other jobs still wait and can still be stopped at 95%. The previous RAM lock was 99%.
+- **Host CPU or memory cap.** The runner will not start a job while RAM is at or over 95% (`SWAP_LOAD`). Gpu-lane jobs ignore the 95% CPU cap when starting, probing, and staying running. Cpu-lane, resolve-lane, and exclusive jobs still wait while CPU is at or over 95% (`CPU_LOAD`). If RAM stays at or over 95% for 16s, the runner kills the newest running job. If CPU stays at or over 95% for 16s, the runner kills the newest running non-gpu job. A `pause_gaming` hold may start while CPU or RAM is at or over 95%, and the host cap does not kill that hold. A ceiling locked earlier with reason `cpu` unlocks at once. The previous RAM lock was 99%.
 - **Out of memory.** A running gpu-lane job prints out-of-memory text, or a gpu-lane job exits non-zero with out-of-memory text or the `STATUS_NO_MEMORY` exit code.
 
 ### Responding to overload
@@ -168,6 +168,7 @@ Since v6.0.1, an overload locks the ceiling instead of starting a backoff timer.
 
 - A locked kind keeps running up to its `num_workers` jobs, but it never probes `num_workers` + 1. Waiting longer never unlocks it on its own, short of the time limit below.
 - The runner records `locked_reason` as the overload signal that locked the ceiling.
+- A ceiling locked with `locked_reason` `cpu` unlocks at once. The CPU cap no longer locks gpu-lane workers.
 - A shared-memory lock (`locked_reason` `shared_spill`) unlocks when the running vision jobs and the processes they started stay at or under 512 MB of shared graphics memory (`RUNNER_SHARED_SPILL_MB`) for 16s (`RUNNER_SHARED_SPILL_S`). That is the same reading that locked the ceiling: the card is no longer borrowing that much system memory for those jobs. If no vision job is running, the sum is zero, so the lock can clear 16s after the last vision job ends. Whole-card free graphics memory does not unlock a shared-memory lock, because a rise in free card memory does not show that those jobs have stopped spilling.
 - Any other lock, including an Ollama-model spill lock, still unlocks when live free graphics memory, read with `nvidia-smi`, is at least 2048 MB (2 GB) above `locked_free_vram_mb` (`RUNNER_UNLOCK_FREE_VRAM_JUMP_MB`). A game, Goose or another program has then freed graphics memory. Killing workers does not move a loaded Ollama model back onto the card, so that lock still waits for the card itself to free memory.
 - Every lock also unlocks when either of these happens:
