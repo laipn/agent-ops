@@ -337,22 +337,24 @@ The runner works best for repeatable, batchable background work split into many 
   - The sentence follows on that same line or the next line.
   - A new prefix always starts a new line.
   - Example: `STATUS: [Broken PPV diagram](https://cursor.com/agents/<id>): The diagram still fails on GitHub.`
-  - `STATUS: [Task](https://cursor.com/agents/<id>):` — a finished fact that is not the finish itself.
-  - `PLAN: [Task](https://cursor.com/agents/<id>):` — what is intended or started but not yet confirmed. If a sentence describes work still running, use `PLAN`.
+  - `STATUS: [Task](https://cursor.com/agents/<id>):` — a finished fact that is not the finish itself. A finished check stays under `STATUS` or `ANSWER`.
+  - `PLAN: [Task](https://cursor.com/agents/<id>):` — a planned edit.
+  - `CHECK: [Task](https://cursor.com/agents/<id>):` — a check that is underway. A finished check stays under `STATUS` or `ANSWER`.
   - `EDIT: [Task](https://cursor.com/agents/<id>):` — when an edit is made, lead with `EDIT: [Task](https://cursor.com/agents/<id>):` and summarize what changed.
   - `NEED YOU: [Task](https://cursor.com/agents/<id>):` — blocked on a human decision or answer. Stays first when blocked.
   - `CLARIFICATION: [Task](https://cursor.com/agents/<id>):` — a question that does not stop the work.
   - `WARNING: [Task](https://cursor.com/agents/<id>):` — something suspected to be an issue. Lead with `WARNING: [Task](https://cursor.com/agents/<id>):` when not blocked.
   - `ANSWER: [Task](https://cursor.com/agents/<id>):` — the reply answers a question. Lead with `ANSWER: [Task](https://cursor.com/agents/<id>):` unless blocked or carrying a warning. `ANSWER: [Task](https://cursor.com/agents/<id>):` marks the sentence that answers the question.
-  - `FOLLOW UP: [Task](https://cursor.com/agents/<id>):` — an optional next step that does not need an answer. `PLAN: [Task](https://cursor.com/agents/<id>):` stays for work already intended or started.
+  - `FOLLOW UP: [Task](https://cursor.com/agents/<id>):` — an optional next step that does not need an answer. `PLAN: [Task](https://cursor.com/agents/<id>):` stays for a planned edit.
   - `DONE: [Task](https://cursor.com/agents/<id>):` — when a task ends, the reply uses `DONE`. When a task or deliverable is finished, use `DONE`.
 - A CLARIFICATION line ends with a question mark.
 - A FOLLOW UP line ends with a question mark.
-- When a reply fits more than one prefix, use only the highest: NEED YOU, WARNING, EDIT, ANSWER, CLARIFICATION, FOLLOW UP, PLAN, DONE, SUMMARY, STATUS.
+- When a reply fits more than one prefix, use only the highest: NEED YOU, WARNING, EDIT, ANSWER, CLARIFICATION, FOLLOW UP, PLAN, CHECK, DONE, SUMMARY, STATUS.
 - Use `SUMMARY: [Task](https://cursor.com/agents/<id>):` only after a long reply, the short version at the end.
-- If a sentence describes work still running, use `PLAN`. Use `STATUS` only for a finished fact that is not the finish itself.
+- If a check is underway, use `CHECK`. `PLAN` stays for a planned edit. A finished check stays under `STATUS` or `ANSWER`. Use `STATUS` only for a finished fact that is not the finish itself.
 - When a task ends, the reply uses `DONE`. When a task or deliverable is finished, use `DONE`. Use `STATUS` only for a fact that is not the finish itself.
 - When `STATUS: [Task](https://cursor.com/agents/<id>):` and `PLAN: [Task](https://cursor.com/agents/<id>):` both appear, `STATUS: [Task](https://cursor.com/agents/<id>):` comes first.
+- When `STATUS: [Task](https://cursor.com/agents/<id>):` and `CHECK: [Task](https://cursor.com/agents/<id>):` both appear, `STATUS: [Task](https://cursor.com/agents/<id>):` comes first.
 - Do not bury a need-you ask inside a status paragraph. If both appear, put `NEED YOU: [Task](https://cursor.com/agents/<id>):` first, then `STATUS: [Task](https://cursor.com/agents/<id>):` for the rest.
 - When a reply is blocked, put `NEED YOU: [Task](https://cursor.com/agents/<id>):` first, even if the reply also answers a question, carries a warning, or makes an edit.
 - Prefer one short labeled block over long prose. Policy.

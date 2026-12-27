@@ -14,14 +14,14 @@ MISS_PREFIX = "Reply prefix miss:"
 MISS_MESSAGE = (
     "Reply prefix miss: the user-visible reply has no prefix line. "
     "Rewrite the reply so it starts with a prefix in the form "
-    "`STATUS: [Task](https://cursor.com/agents/<id>):`, using STATUS, PLAN, "
+    "`STATUS: [Task](https://cursor.com/agents/<id>):`, using STATUS, PLAN, CHECK, "
     "EDIT, NEED YOU, CLARIFICATION, WARNING, ANSWER, FOLLOW UP, DONE, or SUMMARY. "
     "Put each prefix on its own line."
 )
 
 AGENT_ID = r"bc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 PREFIX_LINE = re.compile(
-    r"^(STATUS|PLAN|EDIT|NEED YOU|CLARIFICATION|WARNING|ANSWER|FOLLOW UP|DONE|SUMMARY):"
+    r"^(STATUS|PLAN|CHECK|EDIT|NEED YOU|CLARIFICATION|WARNING|ANSWER|FOLLOW UP|DONE|SUMMARY):"
     r"\s*\[[^\]]+\]\(https://cursor\.com/agents/" + AGENT_ID + r"\):\s*$"
 )
 
