@@ -1,4 +1,6 @@
-# Hidden lane-based job runner v6.1.6.
+# Hidden lane-based job runner v6.1.7.
+# v6.1.7: LOCK TIME LIMIT 15 MINUTES. RUNNER_UNLOCK_AFTER_S defaults to 900 s. The 30-minute idle unlock and the
+#    2 GB free-VRAM jump stay. A one-off spike then cannot pin a long batch for a full hour.
 # v6.1.6: GPU JOBS IGNORE THE CPU CAP. Gpu-lane jobs start, probe, and stay running while system CPU is at or over
 #    95%. They still wait and can still be stopped when system RAM is at or over 95%. Cpu-lane, resolve-lane, and
 #    exclusive jobs still use the 95% CPU cap. A pause_gaming hold still starts and stays at either cap.
@@ -32,7 +34,7 @@
 #    RUNNER_SHARED_SPILL_MB (512) MB of shared GPU memory for RUNNER_SHARED_SPILL_S (16) s) unlocks when the running vision jobs
 #    and the processes they started stay at or under that same 512 MB for 16 s. If no vision job is running, the sum is zero.
 #    Whole-card free VRAM does not unlock a shared-memory lock. The 30-minute idle unlock and the one-hour unlock stay.
-#    An Ollama-model spill lock still unlocks on a 2 GB free-VRAM jump, 30 minutes idle, or one hour after the lock.
+#    An Ollama-model spill lock still unlocks on a 2 GB free-VRAM jump, 30 minutes idle, or 15 minutes after the lock.
 # v6.0.4: CPU LANE MATCHES THE MACHINE. The cpu lane runs as many jobs at once as the machine has CPUs, read with
 #    os.cpu_count() at startup (1 when that count cannot be read). The resolve lane stays at 1. The old cpu limit was 2.
 # v6.0.3: GPU worker ceiling 32. RUNNER_GPU_MAX_WORKERS defaults to 32. The probe still adds one worker at a time and
@@ -47,7 +49,7 @@
 #    trimmed_at, and starts a fresh window. It never trims below 1.
 #    ANTI-OSCILLATION: when GPU use later drops below RUNNER_GPU_UTIL_FULL (99%) and a probe raises num_workers back to trimmed_from,
 #    the kind gets trim_locked with trim_locked_at, so it does not trim that count again. The trim lock clears after
-#    RUNNER_UNLOCK_IDLE_S (1800 s) with no running or queued jobs of the kind, RUNNER_UNLOCK_AFTER_S (3600 s) after trim_locked_at, or
+#    RUNNER_UNLOCK_IDLE_S (1800 s) with no running or queued jobs of the kind, RUNNER_UNLOCK_AFTER_S (900 s) after trim_locked_at, or
 #    when num_workers changes for another reason (an overload, or a probe above trimmed_from).
 #    VRAM LOCK AND TRIMS: a VRAM lock also stores locked_workers, the num_workers at lock time. After a passive trim below it, the kind
 #    may probe back up to locked_workers, never past it. An overload clears trimmed_from and the trim lock.
@@ -87,7 +89,7 @@
 #    If no vision job is running, that sum is zero. Whole-card free VRAM does not unlock a shared-memory lock. Any other lock,
 #    including an Ollama-model spill, still unlocks when live free VRAM (nvidia-smi) is at least
 #    RUNNER_UNLOCK_FREE_VRAM_JUMP_MB (2048) MB above locked_free_vram_mb. Every lock also unlocks when the kind has had no running
-#    or queued jobs for RUNNER_UNLOCK_IDLE_S (1800 s), or RUNNER_UNLOCK_AFTER_S (3600 s) after locked_at, even while a batch keeps
+#    or queued jobs for RUNNER_UNLOCK_IDLE_S (1800 s), or RUNNER_UNLOCK_AFTER_S (900 s) after locked_at, even while a batch keeps
 #    running. Unlocking clears the lock fields. When free VRAM is unreadable at lock time, a lock that uses the free-VRAM jump
 #    records no free VRAM and only the idle rule or the time limit unlocks it. The runner checks unlocks every
 #    RUNNER_UNLOCK_CHECK_S (10 s), also while no gpu job runs. num_workers itself never halves.
@@ -213,7 +215,7 @@ def _cfg(key,env,default):
 HOME_DIR=os.path.expanduser("~")
 JOBCWD=_cfg("job_cwd","RUNNER_JOB_CWD",HOME_DIR if IS_NT else RS)
 DEFAULT_TIMEOUT=7200
-VER="v6.1.6"
+VER="v6.1.7"
 NOTIFY_URL=_cfg("notify_url","RUNNER_NOTIFY_URL","")   # empty: no webhook call
 NOTIFY_MIN_S=float(os.environ.get("RUNNER_NOTIFY_MIN_S") or 120)
 NOTIFY_SECRET=os.path.join(RS,"runner_webhook_secret")
@@ -654,7 +656,7 @@ PROBE_COOLDOWN_S=_envf("RUNNER_PROBE_COOLDOWN_S",30)
 UNLOCK_JUMP_MB=_envf("RUNNER_UNLOCK_FREE_VRAM_JUMP_MB",2048)
 UNLOCK_IDLE_S=_envf("RUNNER_UNLOCK_IDLE_S",1800)
 UNLOCK_CHECK_S=_envf("RUNNER_UNLOCK_CHECK_S",10)
-UNLOCK_AFTER_S=_envf("RUNNER_UNLOCK_AFTER_S",3600)
+UNLOCK_AFTER_S=_envf("RUNNER_UNLOCK_AFTER_S",900)
 SAT_UTIL=_envf("RUNNER_GPU_SAT_UTIL",99)
 SAT_WINDOW_S=_envf("RUNNER_GPU_SAT_WINDOW_S",60)
 PROBE_WINDOW_S=_envf("RUNNER_PROBE_WINDOW_S",60)

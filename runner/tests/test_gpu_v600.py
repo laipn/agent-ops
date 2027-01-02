@@ -1,4 +1,4 @@
-"""Tests for runner v6.1.6: the per-kind adaptive num_workers loop of the gpu lane.
+"""Tests for runner v6.1.7: the per-kind adaptive num_workers loop of the gpu lane.
 
   python -m pytest runner/tests            # or: python runner/tests/test_gpu_v600.py
 
@@ -65,12 +65,12 @@ def teardown_module(module=None):
 # ---- defaults and the start ----
 def test_version_and_defaults():
     m = load()
-    assert m.VER == "v6.1.6"
+    assert m.VER == "v6.1.7"
     assert m.LANE_LIMITS["resolve"] == 1
     assert m.LANE_LIMITS["cpu"] == (os.cpu_count() or 1)
     assert (m.SAT_UTIL, m.SAT_WINDOW_S) == (99.0, 60.0)
     assert (m.GPU_MAX_WORKERS, m.PROBE_COOLDOWN_S, m.PROBE_WINDOW_S) == (64, 30.0, 60.0)
-    assert (m.UNLOCK_JUMP_MB, m.UNLOCK_IDLE_S, m.UNLOCK_AFTER_S) == (2048.0, 1800.0, 3600.0)
+    assert (m.UNLOCK_JUMP_MB, m.UNLOCK_IDLE_S, m.UNLOCK_AFTER_S) == (2048.0, 1800.0, 900.0)
     assert not hasattr(m, "PROBE_BASE_S") and not hasattr(m, "PROBE_MAX_S")
     assert (m.UTIL_FULL, m.UTIL_WINDOW_S, m.SHARED_MB, m.SHARED_S, m.SWAP_LOAD, m.SWAP_S, m.CPU_LOAD) == (99.0, 20.0, 512.0, 16.0, 95.0, 16.0, 95.0)
     assert (m.SETTLE_S, m.REQUEUE_MAX, m.FLOOR_WARN_S) == (20.0, 3, 600.0)
@@ -246,7 +246,7 @@ def test_floor_overload_locks_too():
 def test_locked_kind_never_probes_while_free_vram_has_not_jumped():
     m = load(); now = time.time()
     k = lock_by_failed_probe(m, now)
-    for dt in (100, 600, 1700, 3500):
+    for dt in (100, 300, 600, 850):
         t = now + dt
         free_vram(m, 3000.0 + 1500.0)          # +1.5 GB: not enough
         idle_gpu(m, t)
@@ -256,7 +256,7 @@ def test_locked_kind_never_probes_while_free_vram_has_not_jumped():
         assert k["locked"] is True and k["num_workers"] == 1
     # filling up to num_workers is still allowed while locked
     with m.STATE: m.GJ.clear(); m.RUN.clear()
-    ok, cat, _, _ = admit(m, "r.py", now + 3600)
+    ok, cat, _, _ = admit(m, "r.py", now + 860)
     assert ok and cat == "fit"
 
 def test_unlock_when_free_vram_jumps_2gb():
@@ -275,7 +275,7 @@ def test_unlock_when_free_vram_jumps_2gb():
     assert ok and cat == "probe", msg
 
 def test_unlock_after_30min_idle():
-    m = load(); now = time.time()
+    m = load({"RUNNER_UNLOCK_AFTER_S": "100000"}); now = time.time()
     k = lock_by_failed_probe(m, now)
     with m.STATE: m.GJ.clear(); m.RUN.clear()
     clear_inbox(m)
@@ -289,7 +289,7 @@ def test_unlock_after_30min_idle():
     assert "idle" in rlog_text(m)
 
 def test_idle_clock_restarts_when_the_kind_runs_again():
-    m = load(); now = time.time()
+    m = load({"RUNNER_UNLOCK_AFTER_S": "100000"}); now = time.time()
     k = lock_by_failed_probe(m, now)
     with m.STATE: m.GJ.clear(); m.RUN.clear()
     clear_inbox(m)
@@ -302,13 +302,13 @@ def test_idle_clock_restarts_when_the_kind_runs_again():
     m.unlock_tick(now + 1000 + 1700, force=True)
     assert k["locked"] is True                  # 1700 s idle since the restart, not 2680 s
 
-def test_unlock_1h_after_lock_even_while_batch_runs():
+def test_unlock_15m_after_lock_even_while_batch_runs():
     m = load(); now = time.time()
     k = lock_by_failed_probe(m, now, free=3000.0)
     free_vram(m, 3000.0)                        # no jump; a.py keeps running and jobs stay queued
-    m.unlock_tick(now + 10 + 3590, force=True)
+    m.unlock_tick(now + 10 + 890, force=True)
     assert k["locked"] is True
-    m.unlock_tick(now + 10 + 3601, force=True)
+    m.unlock_tick(now + 10 + 901, force=True)
     assert k["locked"] is False
     assert "time limit" in rlog_text(m)
     idle_gpu(m, now + 3700)
@@ -384,8 +384,8 @@ def test_shared_lock_treats_no_vision_job_as_zero():
     assert k["locked"] is False
     assert "0 MB shared GPU memory" in rlog_text(m)
 
-def test_shared_lock_keeps_30min_idle_and_1h_unlocks():
-    m = load(); now = time.time()
+def test_shared_lock_keeps_30min_idle_and_15m_unlocks():
+    m = load({"RUNNER_UNLOCK_AFTER_S": "100000"}); now = time.time()
     k = lock_shared(m, now)
     with m.STATE: m.GJ.clear(); m.RUN.clear(); m.RPID.clear()
     running(m, "other.py", kind="vision:p1:worker", t0=now)
@@ -403,9 +403,9 @@ def test_shared_lock_keeps_30min_idle_and_1h_unlocks():
     k = lock_shared(m, now, free=3000.0)
     fake_shared(m, {"101": 800.0})
     free_vram(m, 3000.0)
-    m.unlock_tick(now + 3590, force=True)
+    m.unlock_tick(now + 890, force=True)
     assert k["locked"] is True
-    m.unlock_tick(now + 3601, force=True)
+    m.unlock_tick(now + 901, force=True)
     assert k["locked"] is False
     assert "time limit" in rlog_text(m)
 
@@ -548,17 +548,17 @@ def test_locked_ceiling_blocks_probe_past_locked_workers():
     ok, _, msg, _ = admit(m, "x.py", now)
     assert not ok and "ceiling locked" in msg and k["num_workers"] == 3
 
-def test_trim_lock_clears_after_1h_or_30min_idle():
+def test_trim_lock_clears_after_15m_or_30min_idle():
     m = load(); now = time.time()
     k, ok, cat, msg, t = bounce(m, now, False)
     assert k["trim_locked"] is True
     running(m, "n.py", t0=t)
-    m.unlock_tick(t + 3590, force=True)
+    m.unlock_tick(t + 890, force=True)
     assert k["trim_locked"] is True
-    m.unlock_tick(t + 3601, force=True)
+    m.unlock_tick(t + 901, force=True)
     assert not k.get("trim_locked") and "trimmed_from" not in k
     assert "GPU TRIM UNLOCK kind=" + KIND in rlog_text(m)
-    m = load(); now = time.time()
+    m = load({"RUNNER_UNLOCK_AFTER_S": "100000"}); now = time.time()
     k, ok, cat, msg, t = bounce(m, now, False)
     with m.STATE: m.GJ.clear(); m.RUN.clear()
     clear_inbox(m)
@@ -848,7 +848,7 @@ def test_e2e_one_kind_at_a_time_and_state_file():
     lines = txt.splitlines()
     starts = [re.search(r" start (\S+) \(timeout", l).group(1) for l in lines if re.search(r" start \S+ \(timeout", l)]
     assert starts == ["d1.py", "d2.py", "x1.py"], starts
-    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.6" in txt
+    assert "gpu kind other:dry is active" in txt and "gpu lane v6.1.7" in txt
     st = json.load(open(os.path.join(home, "gpu_workers.json")))
     assert st["kinds"]["other:dry"]["num_workers"] == 1 and st["kinds"]["other:alt"]["num_workers"] == 1
 

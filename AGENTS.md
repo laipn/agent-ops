@@ -71,7 +71,7 @@ These rules govern how an agent works on the computer and on the shared box. Eac
 
 ## Graphics-card workers and model jobs
 
-The runner (`runner/job_runner.py`, v6.1.6) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
+The runner (`runner/job_runner.py`, v6.1.7) finds by trying how many gpu-lane jobs of one kind run well together. It does not estimate graphics memory. Each kind keeps a worker count, `num_workers`. The runner adds one worker while the card has room, and it removes workers as soon as the computer shows overload.
 
 Ollama jobs on port 11434 also go through `runner/ollama_runner.py`. While asks are in flight, that helper leaves the live slot count alone. After those asks finish, it applies the new `num_workers` and restarts the server once with the matching slot count.
 
@@ -160,7 +160,7 @@ Since v6.0.2, the runner lowers a kind's `num_workers` by 1, without killing any
 - A trim kills nothing. The next worker that ends is not replaced, so the running count falls to the new `num_workers`. The runner records `trimmed_from` and `trimmed_at`, restarts the saturation window, and logs `GPU SATURATION TRIM`. It never trims below 1.
 - At the lower count, the kind stays there while graphics-card use stays at or above 99%. After another full 60s at or above 99%, the runner trims the kind again while `num_workers` is above 1.
 - When graphics-card use drops below 99% and a probe returns `num_workers` to `trimmed_from`, the runner sets a trim lock. The lock stops the kind from stepping down and back up again and again. A kind whose ceiling an overload locked at `trimmed_from` still probes back up to that locked count, never past it.
-- The trim lock clears on the same rules as a ceiling unlock. It clears after 30m with no running or queued jobs of the kind, or 1h after the trim lock. An overload also clears it, and so does a change of `num_workers` for another reason. The runner logs `GPU TRIM UNLOCK`.
+- The trim lock clears on the same rules as a ceiling unlock. It clears after 30m with no running or queued jobs of the kind, or 15m after the trim lock. An overload also clears it, and so does a change of `num_workers` for another reason. The runner logs `GPU TRIM UNLOCK`.
 
 ### Locked ceiling
 
@@ -173,7 +173,7 @@ Since v6.0.1, an overload locks the ceiling instead of starting a backoff timer.
 - Any other lock, including an Ollama-model spill lock, still unlocks when live free graphics memory, read with `nvidia-smi`, is at least 2048 MB (2 GB) above `locked_free_vram_mb` (`RUNNER_UNLOCK_FREE_VRAM_JUMP_MB`). A game, Goose or another program has then freed graphics memory. Killing workers does not move a loaded Ollama model back onto the card, so that lock still waits for the card itself to free memory.
 - Every lock also unlocks when either of these happens:
   - The kind has had no running or queued jobs for 30m (1800s) (`RUNNER_UNLOCK_IDLE_S`). A ceiling from an earlier session then does not stick.
-  - 1h (3600s) has passed since `locked_at` (`RUNNER_UNLOCK_AFTER_S`), even while a batch keeps running. A one-off spike then cannot pin a long batch.
+  - 15m (900s) has passed since `locked_at` (`RUNNER_UNLOCK_AFTER_S`), even while a batch keeps running. A one-off spike then cannot pin a long batch.
 - Unlocking clears `locked`, `locked_at`, `locked_reason`, `locked_free_vram_mb` and `shared_ok_since`, and the kind probes again from its current `num_workers`. The runner logs each unlock as `GPU UNLOCK`.
 - When free graphics memory cannot be read at lock time, a lock that uses the free-VRAM jump records none, and only the idle rule or the time limit unlocks it. A shared-memory lock does not use that jump.
 - The runner checks for unlocks every 10s (`RUNNER_UNLOCK_CHECK_S`), also while no gpu-lane job runs.
@@ -195,7 +195,7 @@ flowchart TD
   C -- no --> F[Warn at the floor and kill nothing]
   X --> L[Lock the ceiling at the new num_workers]
   F --> L
-  L --> U{Shared-memory lock and vision jobs at or under 512 MB shared memory for 16s, or another lock and free graphics memory up 2 GB, or kind idle 30 min, or 1 hour since the lock?}
+  L --> U{Shared-memory lock and vision jobs at or under 512 MB shared memory for 16s, or another lock and free graphics memory up 2 GB, or kind idle 30 min, or 15 min since the lock?}
   U -- yes --> E[Unlock and probe again from the current num_workers]
   U -- no --> L
 ```
